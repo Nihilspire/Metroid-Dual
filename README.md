@@ -5,7 +5,7 @@ It shows live status, an auto-map with a next-objective guide, and save state sh
 Keeps track of items obtained in game as well as total playtime for ending tracking.
 It runs as an Android app (Surface Duo, dual-screen handhelds, a second display, or split screen) and on
 ROCKNIX dual-screen handhelds (Anbernic RG DS). There's also **Metroid Link**, the companion screen on its own,
-for playing in RetroArch if you want to keep Retroachivement support.
+for playing in RetroArch if you want hardcore Retroachivement support (Metroid Dual itself has softcore, from 0.50).
 
 **No game files are included.** You supply your own *Metroid (USA)* ROM. The font, sprites, map, rooms and item
 table are read from it at runtime.
@@ -45,16 +45,21 @@ See [Releases](../../releases):
   - Auto-map in the style of Zero Mission, coloured by area. The close-up view can be dragged; tap for the whole map.
     Shows item and beam markers and a NEXT guide to the next objective.
   - Mission report (gameplay stat screen) with a signature at the ending.
-- **Save states:** 4 slots with screenshots, plus quick save/load and an auto state on exit.
+- **Save states:** a SAVE STATES page (pause menu, launcher and Link screen) with 4 picture cards, SAVE and LOAD, tap
+  again to confirm; quick save/load, an auto state on exit, and UNDO LOAD.
+- **RetroAchievements (softcore, off by default):** log in under Settings > RETROACHIEVEMENTS; the app keeps only
+  the login token. Save states and fast forward still work, and progress is kept with each state.
 - **Screens:**
   - Surface Duo hinge, a second display, split screen (side by side / top and bottom with a hinge gap),
     or one screen with a side panel or overlay.
   - 16:9 borders themed from the game's own tiles. Border based on the most populous tile in that area.
 - **Controls:** Touch pad support and controller support with rebinding.
 - **NO SLOWDOWN:** the emulator's overclock removes the original game's slowdown.
-- **Launcher music:** synthesized menu music.
+- **Launcher:** a pixel-art scene of Zebes at night, drawn in code, and synthesized menu music. Button prompts and a
+  help line on every menu row, SWAP OK/BACK.
 - **Experimental 3D view:** the game rebuilt in 3D every frame, with a light that follows Samus and a backdrop of the
-  area's own textures.
+  area's own textures. FILL SCREEN covers the whole 16:9 window in every camera, with the rooms around the screen
+  built from your ROM's map.
 - **Playtest codes:** hidden behind the Konami code on the launcher.
 - **Room viewer:** `tools/roomviewer` is a standalone web page that browses every room in 2D/3D from your ROM.
 
@@ -62,7 +67,7 @@ See [Releases](../../releases):
 | Path | |
 |---|---|
 | `app/` | Android app (Java, no AndroidX). `assets/menu` = launcher/pause menu, `assets/link` = Link screen (HTML/JS) |
-| `native/` | libretro frontend for FCEUmm (`nescore.c`), JNI layer, desktop test driver (`drive.c`) |
+| `native/` | libretro frontend for FCEUmm (`nescore.c`), JNI layer, desktop test driver (`drive.c`), RetroAchievements (`ra.c`, `rcheevos/`) |
 | `linux/` | ROCKNIX/Linux build: SDL2 + QuickJS host that runs the same pages (`metroiddual.c`, `metroidlink.c`, `gl3d.c`) |
 | `linkapp/` | Metroid Link for Android (WebView + RetroArch network commands) |
 | `tools/` | build scripts, room viewer, 3D prototype, mock RetroArch server |
@@ -77,7 +82,7 @@ bash tools/build_link_apk.sh       # -> out/Metroid Link <ver>.apk
 ```
 Needs clang, lld, llvm, aapt, zipalign, apksigner, dalvik-exchange, openjdk-17 and android.jar (API 33, e.g.
 from github.com/Sable/android-platforms). The signing keystore is not in the repo: `build_apk.sh` creates a new
-one if `tools/metroiddual.keystore` is missing. Builds signed with a different key can't update an installed copy.
+one (and its password file, `tools/metroiddual.keystore.pass`) if `tools/metroiddual.keystore` is missing. Builds signed with a different key can't update an installed copy.
 
 ROCKNIX (aarch64, glibc 2.36) and desktop test builds:
 ```
@@ -90,6 +95,8 @@ This project is licensed under the **GNU General Public License v2.0 or later** 
 If you do use parts of it in your project, please credit me as a "playtester".
 The release builds include:
 - **libretro-fceumm** (GPL-2.0), github.com/libretro/libretro-fceumm, unmodified, commit `ac0d00a7`.
+- **rcheevos** (MIT), github.com/RetroAchievements/rcheevos, 12.3.0, in `native/rcheevos` (Android, from 0.50).
+  Metroid Dual is not affiliated with RetroAchievements.org.
 - **QuickJS-ng** (MIT), github.com/quickjs-ng/quickjs, unmodified, commit `c1ed1943` (ROCKNIX builds).
 - **SDL 2** (zlib) headers 2.26.5. The ROCKNIX builds use the device's own SDL2 library.
 

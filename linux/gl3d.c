@@ -22,7 +22,7 @@
   X(void, ActiveTexture, (GLenum)) X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat)) X(void, Clear, (GLbitfield)) \
   X(void, Enable, (GLenum)) X(void, Disable, (GLenum)) X(void, DrawArrays, (GLenum, GLint, GLsizei)) X(void, Viewport, (GLint, GLint, GLsizei, GLsizei)) \
   X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) X(const GLubyte *, GetString, (GLenum)) \
-  X(void, BlendFunc, (GLenum, GLenum)) X(void, DepthMask, (GLboolean)) X(GLenum, GetError, (void))
+  X(void, BlendFunc, (GLenum, GLenum)) X(void, DepthMask, (GLboolean)) X(void, CullFace, (GLenum)) X(GLenum, GetError, (void))
 #define GLDECL(r, n, a) r (APIENTRY *n) a;
 static struct { GLFNS(GLDECL) } gl;
 static int gl_load(void) {
@@ -133,7 +133,7 @@ static uint32_t rgbi(int i) { return NESPAL[i & 63]; }
 static int r_fdiv(int a, int b) { int q = a / b; if ((a % b != 0) && ((a < 0) != (b < 0))) q--; return q; }
 static int fmodi(int a, int b) { int m = a % b; return m < 0 ? m + b : m; }
 
-typedef struct { const char *cam, *back; int depth, cave, light; } R3DOpts;
+typedef struct { const char *cam, *back; int depth, cave, light, wide; } R3DOpts;
 static uint8_t r_snap[SNAP]; static int r_have;
 static GLuint r_prog, r_vbo, r_atlas, r_cave, r_mask;
 static GLint uAlpha, transStart, transCount;
@@ -143,7 +143,7 @@ static int r_atlas_valid;
 static float *verts; static int nv, vcap;
 static float pitch_ = 16, yaw_ = 0, zoom_ = 1, camDist = 400, lightX = 128, lightY = -120;
 static int lightMiss = 999; static float lightAmt;   /* light holds Samus's last spot and fades (see Renderer3D.java) */
-static int hasLight, caveStart, caveCount, hudStart, spriteStart;
+static int hasLight, caveStart, caveCount, hudStart, hudText, spriteStart;
 static int ox, oy, bgBase, spBase, ntT, ntP;
 /* Samus's centre on screen from RAM (object slot $0300: action, $030C nametable, $030D Y, $030E X); 0 outside normal
  * play. Colour matching alone also caught frozen enemies and beam shots. See Renderer3D.samusOnScreen. */
@@ -159,7 +159,8 @@ static int samus_on_screen(const uint8_t *f, int *sx, int *sy) {
   }
   return 0;
 }
-static int slab[64], emptyTile[256], passable[256];
+static int slab[64], emptyTile[256], passable[256];      /* slab: 1 solid object, 2 the elevator's platform */
+static int r_fill;                     /* the picture is carried on past the NES screen (FILL SCREEN, rooms3d.c) */
 static float u0_, v0_, u1_, v1_;
 
 static const char *R_VS =
@@ -365,8 +366,9 @@ static int isHud(int y, int t, int x) {
   if ((y != 0x18 && y != 0x22 && y != 0x2C) || x >= 0x50) return 0;
   return t == 0x5E || t == 0x5F || t == 0x76 || t == 0x7F || t == 0x3A || t == 0x6E || t == 0x6F || t == 0xFF || t == 0x58 || t == 0x59 || (t >= 0xA0 && t <= 0xA9);
 }
+/* The Kraid and Ridley statues stand in Brinstar's statue room (area 0); no other Brinstar sprite uses their tiles. */
 static void findSlabs(const uint8_t *f, int area) {
-  for (int s = 0; s < 64; s++) { int o = 0x200 + s * 4, y = f[o], t = f[o + 1]; slab[s] = y < 0xEF && (isDoor(t) || (area == 3 && isStatueTile(t))); }
+  for (int s = 0; s < 64; s++) { int o = 0x200 + s * 4, y = f[o], t = f[o + 1]; slab[s] = y < 0xEF && (isDoor(t) || (area == 0 && isStatueTile(t))); }
   for (int s = 0; s < 64; s++) {
     int o = 0x200 + s * 4, y = f[o], t = f[o + 1], x = f[o + 3];
     if (y >= 0xEF || t != 0x28) continue;
@@ -377,7 +379,7 @@ static void findSlabs(const uint8_t *f, int area) {
     }
     if (run == 3) for (int k = 0; k < 64; k++) {
       int ok = 0x200 + k * 4, kx = f[ok + 3];
-      if (f[ok] == y && kx >= x && kx <= x + 24 && (f[ok + 1] == 0x38 || f[ok + 1] == 0x28)) slab[k] = 1;
+      if (f[ok] == y && kx >= x && kx <= x + 24 && (f[ok + 1] == 0x38 || f[ok + 1] == 0x28)) slab[k] = 2;
     }
   }
 }
@@ -429,11 +431,22 @@ static void quad(float ax, float ay, float az, float bx, float by, float bz, flo
  * Chozo statue or sitting on a pedestal. Drawn as a camera-facing picture instead of a cube.
  * Lava: tiles $F0 (surface) / $F1 (body), recognised by their pattern (Brinstar, Norfair, Kraid and Ridley all load the
  * same lava graphics there) - drawn as a liquid volume through the block depth instead of on the back wall, so the
- * cave backdrop never shows through it. */
+ * cave backdrop never shows through it. Tourian's acid is $A6 / $A7. Solid tiles with lava's picture ($43 / $44: a secret
+ * floor under it) are drawn as lava too, or the 3D view would give the floor away. */
 static const uint8_t LAVA_PAT[32] = { 0x45,0xd7,0xff,0xff,0xfd,0xff,0xbf,0xfb,0,0,0,0,0x02,0,0x40,0x04,
                                       0xff,0xbb,0xff,0xff,0xef,0xff,0x7f,0xfd,0,0x44,0,0,0x10,0,0x80,0x02 };
-static int lavaOk;
-static int isLava(int t) { return lavaOk && (t == 0xF0 || t == 0xF1); }
+static const uint8_t ACID_PAT[32] = { 0x45,0xd7,0xff,0xbb,0xff,0xef,0x7f,0xdd,0,0,0,0x44,0x02,0x50,0x88,0x22,
+                                      0xff,0x77,0xdd,0xf7,0xbe,0xef,0xbb,0x6e,0x24,0x88,0x22,0x48,0x45,0x10,0x46,0xb1 };
+static int liquid[256];                /* 0, or the tile its flat surface is drawn with */
+static void findLiquids(const uint8_t *f) {
+  const uint8_t *c = f + SCHR + bgBase;
+  memset(liquid, 0, sizeof liquid);
+  if (!memcmp(c + 0xF0 * 16, LAVA_PAT, 32)) {
+    liquid[0xF0] = liquid[0xF1] = 0xF1;
+    for (int t = 0; t < 0xA0; t++) if (!memcmp(c + t * 16, LAVA_PAT, 16) || !memcmp(c + t * 16, LAVA_PAT + 16, 16)) liquid[t] = 0xF1;
+  }
+  if ((f[0x74] & 15) == 3 && !memcmp(c + 0xA6 * 16, ACID_PAT, 32)) liquid[0xA6] = liquid[0xA7] = 0xA7;
+}
 static void sphere(float cx, float cy, int set, const int *t4, float x0, float y0) {
   /* A ball looks the same from every side, so it's a flat picture turned to face the camera (billboard), centred in
      the block depth. Depth-tested, so the statue's hand in front still overlaps its lower edge. */
@@ -447,12 +460,42 @@ static void sphere(float cx, float cy, int set, const int *t4, float x0, float y
 #undef BP
   }
 }
-static void buildScene(const uint8_t *f, const R3DOpts *op, int W, int H) {
+#include "rooms3d.c"
+/* The cells drawn: a grid of tiles round the screen, one cell of border to look at neighbours. */
+#define GC 164
+#define GR 132
+enum { K_SOLID = 1, K_FULL = 2, K_LIQUID = 4, K_PASS = 8, K_BALL = 16 };
+static uint8_t g_t[GR][GC], g_p[GR][GC], g_k[GR][GC];
+static int g_lo[GR], g_hi[GR];         /* the columns of each row the camera can see (FILL SCREEN) */
+/* The stretch of x the camera can see along the line y,z (0: none of it). Every edge of the picture is one a*x+b >= 0. */
+static int lineSeen(const float *m, float y, float z, int updown, float *lo, float *hi) {
+  float w0 = m[3], w1 = m[7] * y + m[11] * z + m[15]; *lo = -1e6f; *hi = 1e6f;
+  for (int e = 0; e < (updown ? 4 : 2); e++) {
+    int i = e >> 1; float sg = (e & 1) ? -1.0f : 1.0f;
+    float a = w0 + sg * m[i], b = w1 + sg * (m[4 + i] * y + m[8 + i] * z + m[12 + i]);
+    if (fabsf(a) < 1e-9f) { if (b < 0) return 0; }
+    else if (a > 0) *lo = fmaxf(*lo, -b / a); else *hi = fminf(*hi, -b / a);
+  }
+  return *lo < *hi;
+}
+/* Columns lo..hi-1 (counted from tx0) of the row whose top is y0 that the camera can see; 0: none */
+static int rowSeen(const float *m, float y0, float zf, float zb, float x00, int *lo, int *hi) {
+  float L = 1e6f, H = -1e6f, l, h; int any = 0;
+  for (int k = 0; k < 4; k++) {
+    float y = y0 - (k & 1) * 8, z = (k & 2) ? zb : zf;
+    any |= lineSeen(m, y, z, 1, &l, &h);
+    if (lineSeen(m, y, z, 0, &l, &h)) { L = fminf(L, l); H = fmaxf(H, h); }
+  }
+  if (!any) return 0;
+  *lo = (int)floorf((L - x00) / 8) - 1; *hi = (int)floorf((H - x00) / 8) + 2;
+  return 1;
+}
+static void buildScene(const uint8_t *f, const R3DOpts *op, const float *mvp, float eyeX, float eyeY, int W, int H) {
   nv = 0;
   int D = op->depth; float zf = D / 2.0f, zb = -D / 2.0f;
   float backZ = !strcmp(op->back, "far") ? -D * 2.5f : zb - 0.01f;
+  /* Only the cells the NES screen shows (256x224) come from the game: it writes the next room strip just outside that. */
   int tx0 = r_fdiv(ox, 8), ty0 = r_fdiv(oy + 8, 8), cols = r_fdiv(ox + 255, 8) - tx0 + 1, rows = r_fdiv(oy + 231, 8) - ty0 + 1;
-  if (cols > 40) cols = 40; if (rows > 40) rows = 40;
   memset(r_mask_px, 0, 256 * 240);
   for (int ty = r_fdiv(oy, 8); ty <= r_fdiv(oy + 239, 8); ty++) for (int tx = r_fdiv(ox, 8); tx <= r_fdiv(ox + 255, 8); tx++) {
     ntTile(f, tx * 8, ty * 8); int t = ntT;
@@ -469,76 +512,98 @@ static void buildScene(const uint8_t *f, const R3DOpts *op, int W, int H) {
     int holes = 0; for (int y = 0; y < 8; y++) holes += 8 - __builtin_popcount(f[SCHR + bgBase + t * 16 + y] | f[SCHR + bgBase + t * 16 + y + 8]);
     shapedTile[t] = t < 0xA0 && !e && holes >= 24;
   }
-  static unsigned char solid[42][42], ball[42][42], lava[42][42], pass[42][42], full[42][42];
-  static int trans[42 * 42 * 2]; int nTrans = 0;
-  lavaOk = !memcmp(f + SCHR + bgBase + 0xF0 * 16, LAVA_PAT, 32);
-  for (int r = -1; r <= rows; r++) for (int c = -1; c <= cols; c++) {
-    ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8);
-    solid[r + 1][c + 1] = ntT != 0xFF && ntT < 0xA0 && !emptyTile[ntT];
-    full[r + 1][c + 1] = solid[r + 1][c + 1] && !shapedTile[ntT];
-    lava[r + 1][c + 1] = isLava(ntT);
-    pass[r + 1][c + 1] = passable[ntT];
-    ball[r + 1][c + 1] = 0;
+  findLiquids(f);
+  /* Which cells: the screen's, and with FILL SCREEN as far past it as the camera sees. r, c count from ty0, tx0. */
+  int r0 = 0, r1 = rows, c0 = 0, c1 = cols, fill = r_fill;
+  float x00 = tx0 * 8 - ox, y00 = -(ty0 * 8 - oy), zfar = fminf(zb, backZ);
+#define ROWSEEN(r, lo, hi) rowSeen(mvp, y00 - (r) * 8, zf, zfar, x00, lo, hi)
+  if (fill) {
+    int lo, hi, up = (GR - 2 - rows) / 2, side = (GC - 2 - cols) / 2;
+    while (r0 > -up && ROWSEEN(r0 - 1, &lo, &hi)) r0--;
+    while (r1 < rows + up && ROWSEEN(r1, &lo, &hi)) r1++;
+    for (int r = r0; r < r1; r++) {
+      if (!ROWSEEN(r, &lo, &hi)) { lo = 0; hi = 0; }
+      if (r >= 0 && r < rows) { if (lo > 0) lo = 0; if (hi < cols) hi = cols; }
+      if (lo < -side) lo = -side; if (hi > cols + side) hi = cols + side;
+      g_lo[r - r0] = lo; g_hi[r - r0] = hi;
+      if (lo < c0) c0 = lo; if (hi > c1) c1 = hi;
+    }
+  } else for (int r = r0; r < r1; r++) { g_lo[r - r0] = c0; g_hi[r - r0] = c1; }
+  int u0c = ((ox & 255) >> 3), v0r = r_fdiv(oy % 240 + 8, 8);          /* the cell at r 0, c 0, counted from the place's corner */
+#define G(A, r, c) A[(r) - r0 + 1][(c) - c0 + 1]
+  for (int r = r0 - 1; r <= r1; r++) for (int c = c0 - 1; c <= c1; c++) {
+    int on = r >= 0 && r < rows && c >= 0 && c < cols;
+    if (on || !fill) ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8); else w_tile(u0c + c, v0r + r);
+    int t = ntT, k = 0;
+    if (!on && !fill) k = 0;                                             /* the picture ends here: its edge blocks get a side of their own */
+    else if (liquid[t]) k = K_LIQUID;
+    else if (t < 0xA0 && !emptyTile[t]) k = K_SOLID | (shapedTile[t] ? 0 : K_FULL);              /* full: hides a neighbour's side face */
+    if (passable[t] && !k && (on || fill)) k = K_PASS;
+    G(g_t, r, c) = (uint8_t)t; G(g_p, r, c) = (uint8_t)ntP; G(g_k, r, c) = (uint8_t)k;
   }
-  for (int r = -1; r < rows; r++) for (int c = -1; c < cols; c++) {        /* item balls: $88 $89 / $8A $8B */
-    ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8); if (ntT != 0x88) continue;
-    int p = ntP;
-    ntTile(f, (tx0 + c + 1) * 8, (ty0 + r) * 8); if (ntT != 0x89) continue;
-    ntTile(f, (tx0 + c) * 8, (ty0 + r + 1) * 8); if (ntT != 0x8A) continue;
-    ntTile(f, (tx0 + c + 1) * 8, (ty0 + r + 1) * 8); if (ntT != 0x8B) continue;
-    ball[r + 1][c + 1] = ball[r + 1][c + 2] = ball[r + 2][c + 1] = ball[r + 2][c + 2] = 1;
-    solid[r + 1][c + 1] = solid[r + 1][c + 2] = solid[r + 2][c + 1] = solid[r + 2][c + 2] = 0;
+  for (int r = r0 - 1; r < r1; r++) for (int c = c0 - 1; c < c1; c++) {        /* item balls: $88 $89 / $8A $8B */
+    if (G(g_t, r, c) != 0x88 || G(g_t, r, c + 1) != 0x89 || G(g_t, r + 1, c) != 0x8A || G(g_t, r + 1, c + 1) != 0x8B) continue;
+    G(g_k, r, c) = G(g_k, r, c + 1) = G(g_k, r + 1, c) = G(g_k, r + 1, c + 1) = K_BALL;
     static const int t4[4] = { 0x88, 0x89, 0x8A, 0x8B };
     float x0 = (tx0 + c) * 8 - ox, y0 = -((ty0 + r) * 8 - oy);
-    sphere(x0 + 8, y0 - 7.5f, p, t4, x0, y0);
+    sphere(x0 + 8, y0 - 7.5f, G(g_p, r, c), t4, x0, y0);
   }
-  int backOff = !strcmp(op->back, "off");
-  for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++) {
-    int wx = (tx0 + c) * 8, wy = (ty0 + r) * 8;
-    ntTile(f, wx, wy); int t = ntT, p = ntP;
-    if (t == 0xFF || ball[r + 1][c + 1]) continue;
+  int far = fill && (r1 - r0) * (c1 - c0) > 3000;                     /* DIORAMA and FAR: cut-out blocks off screen get half the layers */
+  int backOff = !strcmp(op->back, "off"), text = (f[0x74] & 15) == 3 && f[0x1D] == 0 && f[0x10B] != 0xFF;
+  static int trans[GR * GC * 2]; int nTrans = 0;
+  /* A block's side is only built if it can face the eye (the rest would be culled anyway). */
+  /* Where the picture ends (no FILL SCREEN) the edge blocks get a side of their own, just inside the cut. */
+  float ex0 = fill ? -1e6f : 0.02f, ex1 = fill ? 1e6f : 255.98f, ey0 = fill ? 1e6f : -8.02f, ey1 = fill ? -1e6f : -231.98f;
+#define K(r, c) G(g_k, r, c)
+  for (int r = r0; r < r1; r++) for (int c = g_lo[r - r0]; c < g_hi[r - r0]; c++) {
+    int wx = (tx0 + c) * 8, wy = (ty0 + r) * 8, t = G(g_t, r, c), p = G(g_p, r, c), k = K(r, c);
+    if (t == 0xFF || (k & K_BALL)) continue;
     float x0 = wx - ox, x1 = x0 + 8, y0 = -(wy - oy), y1 = y0 - 8;
+    float sx0 = fmaxf(x0, ex0), sx1 = fminf(x1, ex1), sy0 = fminf(y0, ey0), sy1 = fmaxf(y1, ey1);     /* where its sides stand */
+    int kU = K(r - 1, c), kD = K(r + 1, c), kL = K(r, c - 1), kR = K(r, c + 1);
     uvRect(p, t); float u0 = u0_, v0 = v0_, u1 = u1_, v1 = v1_;
-    if (lava[r + 1][c + 1]) {
+    if (k & K_LIQUID) {
       /* liquid volume: front face (wave pixels cut out), flat surface 2 px down the wave tile, open sides */
       quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1, 2);
-      if (!lava[r][c + 1]) {
-        float ys = y0 - 2; uvRect(p, 0xF1);
+      float ys = (kU & K_LIQUID) ? y0 : fminf(y0 - 2, sy0);
+      if (!(kU & K_LIQUID)) {
+        uvRect(p, liquid[t]);
         quad(x0, ys, zf, x1, ys, zf, x1, ys, zb, x0, ys, zb, u0_, v1_, u1_, v1_, u1_, v0_, u0_, v0_, 0.92f, 0);
       }
-      float ys = lava[r][c + 1] ? y0 : y0 - 2;
-      if (!lava[r + 1][c] && !solid[r + 1][c]) quad(x0, y1, zb, x0, y1, zf, x0, ys, zf, x0, ys, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.7f, 0);
-      if (!lava[r + 1][c + 2] && !solid[r + 1][c + 2]) quad(x1, y1, zf, x1, y1, zb, x1, ys, zb, x1, ys, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.7f, 0);
+      if (!(kL & (K_LIQUID | K_SOLID)) && eyeX < sx0) quad(sx0, y1, zb, sx0, y1, zf, sx0, ys, zf, sx0, ys, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.7f, 0);
+      if (!(kR & (K_LIQUID | K_SOLID)) && eyeX > sx1) quad(sx1, y1, zf, sx1, y1, zb, sx1, ys, zb, sx1, ys, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.7f, 0);
       continue;
     }
     if ((t == 0xA0 || t == 0xA1) && !emptyTile[t]) {
       float zt = zb + D * 0.4f;
       quad(x0, y1, zt, x1, y1, zt, x1, y0, zt, x0, y0, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.9f, 0);
-      if (!solid[r][c + 1]) quad(x0, y0, zt, x1, y0, zt, x1, y0, zb, x0, y0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.78f, 0);
-      if (!solid[r + 2][c + 1]) quad(x0, y1, zb, x1, y1, zb, x1, y1, zt, x0, y1, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.45f, 0);
-      if (!solid[r + 1][c]) quad(x0, y1, zb, x0, y1, zt, x0, y0, zt, x0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 0);
-      if (!solid[r + 1][c + 2]) quad(x1, y1, zt, x1, y1, zb, x1, y0, zb, x1, y0, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 0);
+      if (!(kU & K_SOLID) && eyeY > sy0) quad(x0, sy0, zt, x1, sy0, zt, x1, sy0, zb, x0, sy0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.78f, 0);
+      if (!(kD & K_SOLID) && eyeY < sy1) quad(x0, sy1, zb, x1, sy1, zb, x1, sy1, zt, x0, sy1, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.45f, 0);
+      if (!(kL & K_SOLID) && eyeX < sx0) quad(sx0, y1, zb, sx0, y1, zt, sx0, y0, zt, sx0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 0);
+      if (!(kR & K_SOLID) && eyeX > sx1) quad(sx1, y1, zt, sx1, y1, zb, sx1, y0, zb, sx1, y0, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 0);
       continue;
     }
-    if (pass[r + 1][c + 1]) {   /* walk-through tile that looks solid (passages, pipes, bushes): on the back wall + faint block */
+    if (k & K_PASS) {   /* walk-through tile that looks solid (passages, pipes, bushes): on the back wall + faint block */
       if (!backOff) quad(x0, y1, backZ, x1, y1, backZ, x1, y0, backZ, x0, y0, backZ, u0, v1, u1, v1, u1, v0, u0, v0, 0.62f, 1);
-      trans[nTrans * 2] = r * 64 + c; trans[nTrans * 2 + 1] = p << 8 | t; nTrans++; continue;
+      trans[nTrans * 2] = r - r0; trans[nTrans * 2 + 1] = c - c0; nTrans++; continue;
     }
-    if (!solid[r + 1][c + 1]) {
-      if (!backOff && !emptyTile[t]) quad(x0, y1, backZ, x1, y1, backZ, x1, y0, backZ, x0, y0, backZ, u0, v1, u1, v1, u1, v0, u0, v0, 0.62f, 1);
+    if (!(k & K_SOLID)) {
+      /* TIME BOMB SET and the rest of the escape's text: at the front, at full brightness */
+      if (text && t >= 0xDA && t <= 0xF4) quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1, 2);
+      else if (!backOff && !emptyTile[t]) quad(x0, y1, backZ, x1, y1, backZ, x1, y0, backZ, x0, y0, backZ, u0, v1, u1, v1, u1, v0, u0, v0, 0.62f, 1);
       continue;
     }
     if (shapedTile[t]) {
-      float step = fmaxf(1.0f, D / 8.0f);
+      float step = fmaxf(1.0f, D / 8.0f) * (far && (r < -1 || r > rows || c < -1 || c > cols) ? 2 : 1);
       for (float zz = zb + step / 2; zz < zf; zz += step) quad(x0, y1, zz, x1, y1, zz, x1, y0, zz, x0, y0, zz, u0, v1, u1, v1, u1, v0, u0, v0, 0.72f, 2);
       quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1, 2);
       continue;
     }
     quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1, 0);
-    if (!full[r][c + 1]) quad(x0, y0, zf, x1, y0, zf, x1, y0, zb, x0, y0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.86f, 0);
-    if (!full[r + 2][c + 1]) quad(x0, y1, zb, x1, y1, zb, x1, y1, zf, x0, y1, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.45f, 0);
-    if (!full[r + 1][c]) quad(x0, y1, zb, x0, y1, zf, x0, y0, zf, x0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.66f, 0);
-    if (!full[r + 1][c + 2]) quad(x1, y1, zf, x1, y1, zb, x1, y0, zb, x1, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.66f, 0);
+    if (!(kU & K_FULL) && eyeY > sy0) quad(x0, sy0, zf, x1, sy0, zf, x1, sy0, zb, x0, sy0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.86f, 0);
+    if (!(kD & K_FULL) && eyeY < sy1) quad(x0, sy1, zb, x1, sy1, zb, x1, sy1, zf, x0, sy1, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.45f, 0);
+    if (!(kL & K_FULL) && eyeX < sx0) quad(sx0, y1, zb, sx0, y1, zf, sx0, y0, zf, sx0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.66f, 0);
+    if (!(kR & K_FULL) && eyeX > sx1) quad(sx1, y1, zf, sx1, y1, zb, sx1, y0, zb, sx1, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.66f, 0);
   }
   findSlabs(f, f[0x74] & 15);
   for (int s = 0; s < 64; s++) {
@@ -547,11 +612,12 @@ static void buildScene(const uint8_t *f, const R3DOpts *op, int W, int H) {
     uvRect(4 + (at & 3), t);
     float ua = (at & 0x40) ? u1_ : u0_, ub = (at & 0x40) ? u0_ : u1_, va = (at & 0x80) ? v1_ : v0_, vb = (at & 0x80) ? v0_ : v1_;
     float X0 = x, X1 = x + 8, Y0 = -y, Y1 = -y - 8;
-    for (float zz = zb + 0.5f; zz < zf; zz += 1) quad(X0, Y1, zz, X1, Y1, zz, X1, Y0, zz, X0, Y0, zz, ua, vb, ub, vb, ub, va, ua, va, 0.72f, 2);
+    float cut = slab[s] == 2 ? 1 : 0, vc = va + (vb - va) * cut / 8, Yc = Y0 - cut;   /* the platform's top line is a 1 px highlight: at the front only */
+    for (float zz = zb + 0.5f; zz < zf; zz += 1) quad(X0, Y1, zz, X1, Y1, zz, X1, Yc, zz, X0, Yc, zz, ua, vb, ub, vb, ub, vc, ua, vc, 0.72f, 2);
     quad(X0, Y1, zf, X1, Y1, zf, X1, Y0, zf, X0, Y0, zf, ua, vb, ub, vb, ub, va, ua, va, 1, 2);
   }
   caveStart = nv; caveCount = 0;
-  if (op->cave && bd_ok) {     /* backdrop plane, half-speed parallax, one texel = one game pixel at its depth */
+  if (op->cave && bd_ok && f[0x1D] == 0) {     /* backdrop plane (not on the title, password, game over and ending screens), half-speed parallax, one texel = one game pixel at its depth */
     float z = -D * 3 - 24, X0 = -1400, X1 = 1656, Yt = 900, Yb = -1300, k = 0.5f;
     float sc = (camDist - z) / camDist;
     float ua = (X0 - 128) / (256 * sc) + accX * k / 256.0f, ub = (X1 - 128) / (256 * sc) + accX * k / 256.0f;
@@ -561,15 +627,19 @@ static void buildScene(const uint8_t *f, const R3DOpts *op, int W, int H) {
   }
   transStart = nv;            /* see-through blocks, drawn blended after the scene */
   for (int i = 0; i < nTrans; i++) {
-    int r = trans[i * 2] / 64, c = trans[i * 2] % 64, p = trans[i * 2 + 1] >> 8, t = trans[i * 2 + 1] & 255;
+    int r = trans[i * 2] + r0, c = trans[i * 2 + 1] + c0, t = G(g_t, r, c), p = G(g_p, r, c);
     float x0 = (tx0 + c) * 8 - ox, x1 = x0 + 8, y0 = -((ty0 + r) * 8 - oy), y1 = y0 - 8;
+    float sx0 = fmaxf(x0, ex0), sx1 = fminf(x1, ex1), sy0 = fminf(y0, ey0), sy1 = fmaxf(y1, ey1);
     uvRect(p, t); float u0 = u0_, v0 = v0_, u1 = u1_, v1 = v1_;
     quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1.1f, 6);
-    if (!solid[r][c + 1] && !pass[r][c + 1]) quad(x0, y0, zf, x1, y0, zf, x1, y0, zb, x0, y0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.95f, 6);
-    if (!solid[r + 2][c + 1] && !pass[r + 2][c + 1]) quad(x0, y1, zb, x1, y1, zb, x1, y1, zf, x0, y1, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 6);
-    if (!solid[r + 1][c] && !pass[r + 1][c]) quad(x0, y1, zb, x0, y1, zf, x0, y0, zf, x0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.75f, 6);
-    if (!solid[r + 1][c + 2] && !pass[r + 1][c + 2]) quad(x1, y1, zf, x1, y1, zb, x1, y0, zb, x1, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.75f, 6);
+    if (!(K(r - 1, c) & (K_FULL | K_PASS))) quad(x0, sy0, zf, x1, sy0, zf, x1, sy0, zb, x0, sy0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.95f, 6);
+    if (!(K(r + 1, c) & (K_FULL | K_PASS))) quad(x0, sy1, zb, x1, sy1, zb, x1, sy1, zf, x0, sy1, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 6);
+    if (!(K(r, c - 1) & (K_FULL | K_PASS))) quad(sx0, y1, zb, sx0, y1, zf, sx0, y0, zf, sx0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.75f, 6);
+    if (!(K(r, c + 1) & (K_FULL | K_PASS))) quad(sx1, y1, zf, sx1, y1, zb, sx1, y0, zb, sx1, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.75f, 6);
   }
+#undef G
+#undef K
+#undef ROWSEEN
   transCount = nv - transStart;
   spriteStart = nv; int found = 0;
   {  /* light: centre of Samus = the palette-0 sprites around the lowest-numbered one */
@@ -602,14 +672,18 @@ static void buildScene(const uint8_t *f, const R3DOpts *op, int W, int H) {
   hudStart = nv;
   float asp = 256.0f * 8 / 7 / 224.0f, rw = W, rh = W / asp;
   if (rh > H) { rh = H; rw = H * asp; }
-  float rx = (W - rw) / 2, ry = (H - rh) / 2, sx = rw / 256.0f, sy = rh / 224.0f;
-  for (int s = 0; s < 64; s++) {
-    int o = 0x200 + s * 4, y = f[o] + 1, t = f[o + 1], at = f[o + 2], x = f[o + 3];
-    if (y >= 240 || !isHud(y, t, x) || t == 0xFF) continue;
-    uvRect(4 + (at & 3), t);
-    float ua = (at & 0x40) ? u1_ : u0_, ub = (at & 0x40) ? u0_ : u1_, va = (at & 0x80) ? v1_ : v0_, vb = (at & 0x80) ? v0_ : v1_;
-    float X0 = rx + x * sx, X1 = rx + (x + 8) * sx, Y0 = ry + (y - 8) * sy, Y1 = ry + y * sy;
-    quad(X0, Y1, 0, X1, Y1, 0, X1, Y0, 0, X0, Y0, 0, ua, vb, ub, vb, ub, va, ua, va, 1, 4);
+  float rx = fill ? 0 : (W - rw) / 2, ry = fill ? 0 : (H - rh) / 2, sx = rw / 256.0f, sy = rh / 224.0f;   /* filled: at the window's own corner */
+  for (int k = fill ? 0 : 4; k < 5; k++) {        /* 0-3: its outline, in black, for bright walls behind it */
+    static const int OX[5] = { -1, 1, 0, 0, 0 }, OY[5] = { 0, 0, -1, 1, 0 };
+    if (k == 4) hudText = nv;
+    for (int s = 0; s < 64; s++) {
+      int o = 0x200 + s * 4, y = f[o] + 1, t = f[o + 1], at = f[o + 2], x = f[o + 3];
+      if (y >= 240 || !isHud(y, t, x) || t == 0xFF) continue;
+      uvRect(4 + (at & 3), t);
+      float ua = (at & 0x40) ? u1_ : u0_, ub = (at & 0x40) ? u0_ : u1_, va = (at & 0x80) ? v1_ : v0_, vb = (at & 0x80) ? v0_ : v1_;
+      float X0 = rx + (x + OX[k]) * sx, X1 = X0 + 8 * sx, Y0 = ry + (y - 8 + OY[k]) * sy, Y1 = Y0 + 8 * sy;
+      quad(X0, Y1, 0, X1, Y1, 0, X1, Y0, 0, X0, Y0, 0, ua, vb, ub, vb, ub, va, ua, va, k == 4 ? 1 : 0, 4);
+    }
   }
 }
 
@@ -624,8 +698,9 @@ static void cam_preset(const char *n, float *p) {
 static void r3d_draw(const R3DOpts *op, int W, int H) {
   if (!r_have) return;
   const uint8_t *f = r_snap;
-  view(f); buildAtlas(f); follow_scroll(); buildScene(f, op, W, H);
-  if (op->cave) build_backdrop(f);    /* after buildScene (uses emptyTile); the plane shows from the next frame */
+  view(f); buildAtlas(f); follow_scroll();
+  if (rom != w_rom || rom_len != w_len) w_load(rom, rom_len);
+  r_fill = op->wide && w_place(f);
   float pr[3]; cam_preset(op->cam, pr);
   pitch_ += (pr[0] - pitch_) * 0.12f; yaw_ += (pr[1] - yaw_) * 0.12f; zoom_ += (pr[2] - zoom_) * 0.12f;
   uint32_t bgc = rgbi(f[SPAL]);
@@ -640,6 +715,8 @@ static void r3d_draw(const R3DOpts *op, int W, int H) {
   m_persp(proj, fov, asp, 10, 5000); m_lookat(viewM, ex, ey, ez, cx, cy, 0, 0, 1, 0);
   m_ident(stretch); stretch[0] = 8.0f / 7; stretch[12] = 128 - 128 * 8.0f / 7;
   m_mul(tmp, viewM, stretch); m_mul(mvp, proj, tmp);
+  buildScene(f, op, mvp, 128 + (ex - 128) * 7 / 8, ey, W, H);
+  if (op->cave) build_backdrop(f);    /* after buildScene (uses emptyTile); the plane shows from the next frame */
 
   gl.UseProgram(r_prog);
   gl.BindBuffer(GL_ARRAY_BUFFER, r_vbo); gl.BufferData(GL_ARRAY_BUFFER, nv * 7 * 4, verts, GL_STREAM_DRAW);
@@ -650,7 +727,7 @@ static void r3d_draw(const R3DOpts *op, int W, int H) {
   if (aKind >= 0) { gl.EnableVertexAttribArray(aKind); gl.VertexAttribPointer(aKind, 1, GL_FLOAT, GL_FALSE, st, (void *)24); }
   gl.UniformMatrix4fv(uMvp, 1, GL_FALSE, mvp);
   gl.Uniform3f(uBg, ((bgc >> 16) & 255) / 255.0f, ((bgc >> 8) & 255) / 255.0f, (bgc & 255) / 255.0f);
-  gl.Uniform1i(uEdge, 1);
+  gl.Uniform1i(uEdge, r_fill ? 2 : 1);  /* clip to the NES screen window, unless it's carried on past it */
   gl.Uniform1f(uLightOn, op->light ? lightAmt : 0); gl.Uniform2f(uLight, lightX, lightY);
   gl.Uniform3f(uTint, 0.5f, 0.5f, 0.5f); gl.Uniform3f(uFog, 0, 0, 0);
   gl.ActiveTexture(GL_TEXTURE0); gl.BindTexture(GL_TEXTURE_2D, r_atlas); gl.Uniform1i(uTex, 0);
@@ -663,15 +740,17 @@ static void r3d_draw(const R3DOpts *op, int W, int H) {
   if (transCount > 0) {
     gl.Uniform1i(uMode, 0); gl.Uniform1f(uAlpha, 0.42f);
     gl.Enable(GL_BLEND); gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); gl.DepthMask(GL_FALSE);
-    gl.DrawArrays(GL_TRIANGLES, transStart, transCount);
+    gl.CullFace(GL_FRONT); gl.DrawArrays(GL_TRIANGLES, transStart, transCount);     /* their far insides first, or they look open */
+    gl.CullFace(GL_BACK); gl.DrawArrays(GL_TRIANGLES, transStart, transCount);
     gl.DepthMask(GL_TRUE); gl.Disable(GL_BLEND); gl.Uniform1f(uAlpha, 1);
   }
   if (hudStart > spriteStart) { gl.Uniform1i(uMode, 0); gl.Disable(GL_DEPTH_TEST); gl.DrawArrays(GL_TRIANGLES, spriteStart, hudStart - spriteStart); gl.Enable(GL_DEPTH_TEST); }
   if (nv > hudStart) {
     float o[16]; m_ortho(o, 0, W, H, 0, -1, 1);
     gl.Disable(GL_DEPTH_TEST); gl.Disable(GL_CULL_FACE);
-    gl.UniformMatrix4fv(uMvp, 1, GL_FALSE, o); gl.Uniform1i(uMode, 2);
-    gl.DrawArrays(GL_TRIANGLES, hudStart, nv - hudStart);
+    gl.UniformMatrix4fv(uMvp, 1, GL_FALSE, o);
+    if (hudText > hudStart) { gl.Uniform1i(uMode, 0); gl.DrawArrays(GL_TRIANGLES, hudStart, hudText - hudStart); }
+    gl.Uniform1i(uMode, 2); gl.DrawArrays(GL_TRIANGLES, hudText, nv - hudText);
   }
   gl.Disable(GL_DEPTH_TEST); gl.Disable(GL_CULL_FACE);
   gl.DisableVertexAttribArray(aPos); gl.DisableVertexAttribArray(aUv);

@@ -15,6 +15,7 @@ double nes_rate(void);
 int nes_peek(unsigned a);
 void nes_poke(unsigned a, unsigned v);
 int nes_ppu_peek(unsigned a);
+int nes_ppu_reg(unsigned i);                   /* $2000-$2003 as FCEUmm keeps them (PPU[]), for RetroAchievements (0.50) */
 size_t nes_state_size(void);
 int nes_state_save(void *buf, size_t n);
 int nes_state_load(const void *buf, size_t n);

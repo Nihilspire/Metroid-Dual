@@ -5,6 +5,7 @@
 #include <string.h>
 #include <android/log.h>
 #include "nescore.h"
+#include "ra.h"
 
 #define J(name) Java_com_jack_metroiddual_Native_##name
 #define EXPORT __attribute__((visibility("default")))
@@ -21,10 +22,12 @@ EXPORT jint J(init)(JNIEnv *e, jclass c, jstring sys, jstring save) {
 }
 EXPORT jint J(load)(JNIEnv *e, jclass c, jstring path) {
   const char *p = (*e)->GetStringUTFChars(e, path, 0); int r = nes_load(p);
-  (*e)->ReleaseStringUTFChars(e, path, p); return r;
+  (*e)->ReleaseStringUTFChars(e, path, p);
+  if (r == 0) md_ra_live(1);   /* RetroAchievements (0.50): only runFrame's frames are looked at */
+  return r;
 }
-EXPORT void J(unload)(JNIEnv *e, jclass c) { nes_unload(); }
-EXPORT void J(reset)(JNIEnv *e, jclass c) { nes_reset(); }
+EXPORT void J(unload)(JNIEnv *e, jclass c) { md_ra_live(0); nes_unload(); }
+EXPORT void J(reset)(JNIEnv *e, jclass c) { nes_reset(); md_ra_reset(); }
 EXPORT jdouble J(fps)(JNIEnv *e, jclass c) { return nes_fps(); }
 EXPORT jdouble J(rate)(JNIEnv *e, jclass c) { return nes_rate(); }
 EXPORT void J(setOverclock)(JNIEnv *e, jclass c, jboolean on) { nes_set_overclock(on); }
@@ -36,6 +39,7 @@ EXPORT void J(setPalette)(JNIEnv *e, jclass c, jstring s) {
 EXPORT jint J(runFrame)(JNIEnv *e, jclass c, jint pad, jobject dst) {
   nes_set_pad((unsigned)pad);
   nes_run();
+  md_ra_frame();   /* RetroAchievements (0.50): the whole frame, on this (the emulation) thread */
   int w, h, fresh; const uint16_t *fb = nes_frame(&w, &h, &fresh);
   if (!fresh || !dst) return 0;
   void *d = (*e)->GetDirectBufferAddress(e, dst); jlong cap = (*e)->GetDirectBufferCapacity(e, dst);
@@ -78,16 +82,19 @@ EXPORT jint J(stateSave)(JNIEnv *e, jclass c, jstring path) {
   const char *p = (*e)->GetStringUTFChars(e, path, 0);
   FILE *f = ok ? fopen(p, "wb") : NULL; int r = -2;
   if (f) { r = fwrite(buf, 1, n, f) == n ? 0 : -3; fclose(f); }
+  if (r == 0) md_ra_state_saved(p);   /* RetroAchievements' counts beside it, "<state>.ra" (0.50) */
   (*e)->ReleaseStringUTFChars(e, path, p); free(buf); return r;
 }
 EXPORT jint J(stateLoad)(JNIEnv *e, jclass c, jstring path) {
   const char *p = (*e)->GetStringUTFChars(e, path, 0);
-  FILE *f = fopen(p, "rb"); (*e)->ReleaseStringUTFChars(e, path, p);
-  if (!f) return -1;
+  FILE *f = fopen(p, "rb");
+  if (!f) { (*e)->ReleaseStringUTFChars(e, path, p); return -1; }
   fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
   void *buf = malloc(n); int r = -2;
   if (fread(buf, 1, n, f) == (size_t)n) r = nes_state_load(buf, n) ? 0 : -3;
-  fclose(f); free(buf); return r;
+  fclose(f); free(buf);
+  if (r == 0) md_ra_state_loaded(p);   /* its counts back, or every count starts again (0.50) */
+  (*e)->ReleaseStringUTFChars(e, path, p); return r;
 }
 
 /* One frame's worth of what the 3D view needs: RAM 0x800 | nametables $2000-$2FFF 0x1000 | palette 0x20 | CHR 0x2000. */

@@ -60,26 +60,33 @@ final class RomGfx {
         paint.setColorFilter(new android.graphics.PorterDuffColorFilter(color, android.graphics.PorterDuff.Mode.SRC_IN));
         for (int i = 0; i < s.length(); i++) {
             char ch = s.charAt(i);
-            if (ch == '.') { Paint dot = new Paint(); dot.setColor(color); float bx = x + i * 8 * px; c.drawRect(bx + 3 * px, y + 5 * px, bx + 5 * px, y + 7 * px, dot); continue; }
-            if (ch == '%') {
-                Paint dot = new Paint(); dot.setColor(color); float bx = x + i * 8 * px;
-                c.drawRect(bx + px, y + px, bx + 3 * px, y + 3 * px, dot); c.drawRect(bx + 5 * px, y + 5 * px, bx + 7 * px, y + 7 * px, dot);
-                for (int k = 0; k < 6; k++) c.drawRect(bx + (6 - k) * px, y + (k + 1) * px, bx + (7 - k) * px, y + (k + 2) * px, dot);
-                continue;
-            }
-            if (ch == ':' || ch == '/') {
-                Paint dot = new Paint(); dot.setColor(color);
-                float bx = x + i * 8 * px;
-                if (ch == ':') { c.drawRect(bx + 3 * px, y + 2 * px, bx + 5 * px, y + 4 * px, dot); c.drawRect(bx + 3 * px, y + 5 * px, bx + 5 * px, y + 7 * px, dot); }
-                else for (int k = 0; k < 6; k++) c.drawRect(bx + (6 - k) * px, y + k * px, bx + (7 - k) * px, y + (k + 1) * px, dot);
-                continue;
-            }
             int t = code(ch);
-            if (t >= 0) {
+            Bitmap g = t >= 0 ? glyphs[t] : extra(ch);
+            if (g != null) {
                 dst.set(Math.round(x + i * 8 * px), Math.round(y), Math.round(x + (i + 1) * 8 * px), Math.round(y + 8 * px));
-                c.drawBitmap(glyphs[t], src, dst, paint);
+                c.drawBitmap(g, src, dst, paint);
             }
         }
         paint.setColorFilter(null);
+    }
+
+    /** Marks the ROM's font hasn't got, drawn here 8 x 8 as the menus draw them (nesgfx.js EXTRA), so the cards over the
+     *  game (RetroAchievements, 0.50) and the menus use the same letters. A row's bits, left pixel highest. */
+    private static final String EXTRA_CHARS = ":/.!%+><',()";
+    private static final int[][] EXTRA_ROWS = {
+        { 0, 0, 24, 24, 0, 24, 24, 0 }, { 2, 6, 12, 24, 48, 96, 64, 0 }, { 0, 0, 0, 0, 0, 24, 24, 0 },
+        { 24, 24, 24, 24, 24, 0, 24, 0 }, { 98, 102, 12, 24, 48, 102, 70, 0 }, { 0, 24, 24, 126, 24, 24, 0, 0 },
+        { 32, 48, 56, 60, 56, 48, 32, 0 }, { 4, 12, 28, 60, 28, 12, 4, 0 }, { 24, 24, 48, 0, 0, 0, 0, 0 },
+        { 0, 0, 0, 0, 0, 24, 24, 48 }, { 12, 24, 48, 48, 48, 24, 12, 0 }, { 48, 24, 12, 12, 12, 24, 48, 0 } };
+    private final Bitmap[] extras = new Bitmap[EXTRA_CHARS.length()];
+    private Bitmap extra(char ch) {
+        int k = EXTRA_CHARS.indexOf(ch);
+        if (k < 0) return null;
+        if (extras[k] == null) {
+            Bitmap bm = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) if ((EXTRA_ROWS[k][y] >> (7 - x) & 1) != 0) bm.setPixel(x, y, -1);
+            extras[k] = bm;
+        }
+        return extras[k];
     }
 }

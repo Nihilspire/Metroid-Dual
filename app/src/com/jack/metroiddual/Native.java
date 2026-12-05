@@ -25,6 +25,32 @@ public final class Native {
     public static native void ppu(byte[] out);
     /** RAM 0x800 | nametables 0x1000 | palette 0x20 | CHR 0x2000 (0x3820 bytes) for the 3D view. */
     public static native void snapshot(byte[] out);
+    /** States; RetroAchievements' counts (0.50) go beside each as "<path>.ra" and come back with it (native/ra.c). */
     public static native int stateSave(String path);
     public static native int stateLoad(String path);
+
+    // RetroAchievements, softcore only (0.50; native/ra.c, rajni.c; Ra.java drives them)
+    public static native boolean raInit();
+    /** user and secret in UTF-8; secret: the password once, or the token RA gave (token = true). */
+    public static native void raLogin(byte[] user, byte[] secret, boolean token);
+    public static native void raLogout();
+    /** Hashes the ROM and asks for its set: off the UI thread (it reads the file). */
+    public static native void raLoad(String romPath);
+    public static native void raUnload();
+    public static native void raReset();
+    /** While no frames run (the menu, paused): rc_client's pings and retries. */
+    public static native void raIdle();
+    /** The next request rc_client wants sent, waiting up to waitMs: { id, url, post or null, content type or null }. */
+    public static native String[] raNext(int waitMs);
+    /** Its answer: the HTTP status (or -2: nothing came back) and the body. */
+    public static native void raReply(int id, int status, byte[] body);
+    /** The next event (type, id, points, title, description, frame, badge; 0x1F between), UTF-8, or null. */
+    public static native byte[] raPoll();
+    /** user, token, softcore points (0x1F between); empty when not logged in. */
+    public static native byte[] raUser();
+    /** game id, title, unlocked, total, hash (0x1F between); empty when no set is loaded. */
+    public static native byte[] raGame();
+    /** The ACHIEVEMENTS page's list (ra.h md_ra_list), empty when no set is loaded. */
+    public static native byte[] raList();
+    public static native String raUserAgent();
 }

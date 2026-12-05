@@ -16,8 +16,8 @@ import javax.microedition.khronos.opengles.GL10;
  * Experimental 3D view (Dev settings). Rebuilds each emulated frame from memory: background tiles below $A0
  * (Metroid's solid tiles) become blocks, other tiles a back wall, sprites stand as cut-outs in the middle of the
  * block depth, HUD sprites stay flat in front. A dimmed wall of the area's own rock blocks (read from the ROM)
- * fills the empty space behind.
- * Same logic as tools/viewer3d/metroid3d.html.
+ * fills the empty space behind. With FILL SCREEN the rooms are carried on past the NES screen (Rooms3D).
+ * Same logic as linux/gl3d.c; tools/viewer3d/metroid3d.html is the older, smaller one.
  */
 final class Renderer3D implements GLSurfaceView.Renderer {
     static final int SNAP = 0x3820, NT = 0x800, PAL = 0x1800, CHR = 0x1820;
@@ -26,6 +26,10 @@ final class Renderer3D implements GLSurfaceView.Renderer {
     volatile String camPreset = "tilt", back = "near";
     volatile int depth = 16;
     volatile boolean cave = true, light = true;
+    volatile boolean wide = true;          // FILL SCREEN: the rooms carried on past the NES screen (Rooms3D)
+    volatile boolean filling;              // it's doing so now: the themed borders make way
+    volatile Runnable onFilling;           // called (GL thread) when that changes
+    volatile float hudLeft;                // px: the touch pad's menu button ends here; a filled picture's status line starts clear of it
     volatile byte[] rom;     // the player's ROM: the backdrop is built from the area's own blocks
 
     private final Object lock = new Object();
@@ -49,6 +53,9 @@ final class Renderer3D implements GLSurfaceView.Renderer {
     private float pitch = 16, yaw = 0, zoom = 1;
     private float[] verts = new float[1 << 17];
     private int nv;
+    private final Rooms3D around = new Rooms3D();
+    private boolean fill;                  // this frame's picture is carried on past the NES screen
+    private int fillMiss;
     private FloatBuffer fb = ByteBuffer.allocateDirect(verts.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
 
     private static final String VS =
@@ -154,13 +161,15 @@ final class Renderer3D implements GLSurfaceView.Renderer {
     static final int[] STATUE_TILES = { 0xFA, 0xFB, 0xC5, 0xC6, 0xC7, 0xD5, 0xD6, 0xD7, 0xE5, 0xE6, 0xE7,
                                         0xC8, 0xC9, 0xEB, 0xD8, 0xD9, 0xEA, 0xE8, 0xE9 };
     static boolean isStatueTile(int t) { for (int v : STATUE_TILES) if (v == t) return true; return false; }
-    private final boolean[] slab = new boolean[64];
+    private final boolean[] slab = new boolean[64], platform = new boolean[64];    // platform: the elevator's
     /** Marks OAM entries that are solid objects: door bubbles, the elevator platform (a row of 4 sprites
-     *  $28 $38 $38 $28 on one line) and the Kraid/Ridley statues in Tourian. */
+     *  $28 $38 $38 $28 on one line) and the Kraid/Ridley statues in Brinstar's statue room (no other Brinstar sprite uses
+     *  their tiles; in Tourian the same ones are parts of a Metroid). */
     private void findSlabs(byte[] f, int area) {
         for (int s = 0; s < 64; s++) {
             int o = 0x200 + s * 4, y = u8(f[o]), t = u8(f[o + 1]);
-            slab[s] = y < 0xEF && (isDoor(t) || (area == 3 && isStatueTile(t)));
+            platform[s] = false;
+            slab[s] = y < 0xEF && (isDoor(t) || (area == 0 && isStatueTile(t)));
         }
         for (int s = 0; s < 64; s++) {
             int o = 0x200 + s * 4, y = u8(f[o]), t = u8(f[o + 1]), x = u8(f[o + 3]);
@@ -172,7 +181,7 @@ final class Renderer3D implements GLSurfaceView.Renderer {
             }
             if (run == 3) for (int k = 0; k < 64; k++) {
                 int ok = 0x200 + k * 4, kx = u8(f[ok + 3]);
-                if (u8(f[ok]) == y && kx >= x && kx <= x + 24 && (u8(f[ok + 1]) == 0x38 || u8(f[ok + 1]) == 0x28)) slab[k] = true;
+                if (u8(f[ok]) == y && kx >= x && kx <= x + 24 && (u8(f[ok + 1]) == 0x38 || u8(f[ok + 1]) == 0x28)) slab[k] = platform[k] = true;
             }
         }
     }
@@ -351,7 +360,7 @@ final class Renderer3D implements GLSurfaceView.Renderer {
     }
     private void followScroll() {
         if (lastOx != Integer.MIN_VALUE) {
-            int dx = Math.floorMod(ox - lastOx + 256, 512) - 256, dy = Math.floorMod(oy - lastOy + 240, 480) - 240;
+            int dx = fmod(ox - lastOx + 256, 512) - 256, dy = fmod(oy - lastOy + 240, 480) - 240;
             if (Math.abs(dx) <= 16) accX = (accX + dx + 512) % 512;
             if (Math.abs(dy) <= 16) accY = (accY + dy + 512) % 512;
         }
@@ -378,12 +387,41 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         push(ax, ay, az, ua, va, shade, kind); push(cx, cy, cz, uc, vc, shade, kind); push(dx, dy, dz, ud, vd, shade, kind);
     }
 
-    private int caveStart, caveCount, hudStart, spriteStart;
+    private int caveStart, caveCount, hudStart, hudText, spriteStart;
     private boolean maskDirty;
     private final boolean[] emptyTile = new boolean[256], passable = new boolean[256], shapedTile = new boolean[256];
     static final int SHAPED_MIN = 24;     // see-through pixels (of 64) for a solid tile to be built as a cut-out stack
-    private final int[] transCells = new int[40 * 40 * 2];
+    // The cells drawn: a grid of tiles round the screen, one cell of border to look at neighbours.
+    private static final int GC = 164, GR = 132, SOLID = 1, FULL = 2, LIQUID = 4, PASS = 8, ITEM = 16;
+    private final byte[] gT = new byte[GR * GC], gP = new byte[GR * GC], gK = new byte[GR * GC];
+    private final int[] gLo = new int[GR], gHi = new int[GR];      // the columns of each row the camera can see (FILL SCREEN)
+    private final int[] transCells = new int[GR * GC * 2];
     private int nTrans;
+    /** The stretch of x the camera can see along the line y,z (false: none). Every edge of the picture is one a*x+b >= 0. */
+    private float segLo, segHi;
+    private boolean lineSeen(float[] m, float y, float z, boolean upDown) {
+        float w0 = m[3], w1 = m[7] * y + m[11] * z + m[15]; segLo = -1e6f; segHi = 1e6f;
+        for (int e = 0; e < (upDown ? 4 : 2); e++) {
+            int i = e >> 1; float sg = (e & 1) != 0 ? -1f : 1f;
+            float a = w0 + sg * m[i], b = w1 + sg * (m[4 + i] * y + m[8 + i] * z + m[12 + i]);
+            if (Math.abs(a) < 1e-9f) { if (b < 0) return false; }
+            else if (a > 0) segLo = Math.max(segLo, -b / a); else segHi = Math.min(segHi, -b / a);
+        }
+        return segLo < segHi;
+    }
+    /** Columns rowLo..rowHi-1 (counted from tx0) of the row whose top is y0 that the camera can see; false: none. */
+    private int rowLo, rowHi;
+    private boolean rowSeen(float[] m, float y0, float zf, float zb, float x00) {
+        float L = 1e6f, H = -1e6f; boolean any = false;
+        for (int k = 0; k < 4; k++) {
+            float y = y0 - (k & 1) * 8, z = (k & 2) != 0 ? zb : zf;
+            any |= lineSeen(m, y, z, true);
+            if (lineSeen(m, y, z, false)) { L = Math.min(L, segLo); H = Math.max(H, segHi); }
+        }
+        if (!any) return false;
+        rowLo = (int) Math.floor((L - x00) / 8) - 1; rowHi = (int) Math.floor((H - x00) / 8) + 2;
+        return true;
+    }
     private float lightX = 128, lightY = -120, camDist = 400;
     private boolean hasLight;
     // Samus isn't always findable (the screw attack cycles her sprites through other palettes): the light stays where
@@ -392,11 +430,25 @@ final class Renderer3D implements GLSurfaceView.Renderer {
 
     /** Lava: $F0 (surface) / $F1 (body), recognised by their pattern (Brinstar, Norfair, Kraid and Ridley all load the
      *  same lava graphics there). Drawn as a liquid volume through the block depth instead of on the back wall, so the
-     *  cave backdrop never shows through it. */
+     *  cave backdrop never shows through it. Tourian's acid is $A6 / $A7. Solid tiles with lava's picture ($43 / $44: a
+     *  secret floor under it) are drawn as lava too, or the 3D view would give the floor away. */
     private static final int[] LAVA_PAT = { 0x45,0xd7,0xff,0xff,0xfd,0xff,0xbf,0xfb,0,0,0,0,0x02,0,0x40,0x04,
                                             0xff,0xbb,0xff,0xff,0xef,0xff,0x7f,0xfd,0,0x44,0,0,0x10,0,0x80,0x02 };
-    private boolean lavaOk;
-    private boolean isLava(int t) { return lavaOk && (t == 0xF0 || t == 0xF1); }
+    private static final int[] ACID_PAT = { 0x45,0xd7,0xff,0xbb,0xff,0xef,0x7f,0xdd,0,0,0,0x44,0x02,0x50,0x88,0x22,
+                                            0xff,0x77,0xdd,0xf7,0xbe,0xef,0xbb,0x6e,0x24,0x88,0x22,0x48,0x45,0x10,0x46,0xb1 };
+    private final int[] liquid = new int[256];     // 0, or the tile its flat surface is drawn with
+    private boolean same(byte[] f, int tile, int[] pat, int from, int n) {
+        for (int i = 0; i < n; i++) if (u8(f[CHR + bgBase + tile * 16 + i]) != pat[from + i]) return false;
+        return true;
+    }
+    private void findLiquids(byte[] f) {
+        Arrays.fill(liquid, 0);
+        if (same(f, 0xF0, LAVA_PAT, 0, 32)) {
+            liquid[0xF0] = liquid[0xF1] = 0xF1;
+            for (int t = 0; t < 0xA0; t++) if (same(f, t, LAVA_PAT, 0, 16) || same(f, t, LAVA_PAT, 16, 16)) liquid[t] = 0xF1;
+        }
+        if ((f[0x74] & 15) == 3 && same(f, 0xA6, ACID_PAT, 0, 32)) liquid[0xA6] = liquid[0xA7] = 0xA7;
+    }
     /** Item ball ($88 $89 / $8A $8B, the same tiles in every area): a power-up held by a Chozo statue. A ball looks the
      *  same from every side, so it's a flat picture turned to face the camera, centred in the block depth instead of a
      *  cube. Depth-tested, so the statue's hand in front still overlaps its lower edge. */
@@ -416,13 +468,13 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         }
     }
 
-    private void buildScene(byte[] f) {
+    private void buildScene(byte[] f, float[] mvp, float eyeX, float eyeY) {
         nv = 0;
         int D = depth;
         float zf = D / 2f, zb = -D / 2f;
         float backZ = back.equals("far") ? -D * 2.5f : zb - 0.01f;
-        // Only the cells the NES screen shows (256x224). The game writes the next room strip just outside that
-        // window while scrolling, so building more would show terrain drawing in.
+        // Only the cells the NES screen shows (256x224) come from the game: it writes the next room strip just outside that
+        // window while scrolling, so building more from it would show terrain drawing in.
         int tx0 = fdiv(ox, 8), ty0 = fdiv(oy + 8, 8), cols = fdiv(ox + 255, 8) - tx0 + 1, rows = fdiv(oy + 231, 8) - ty0 + 1;
         // NES sprite priority: a "behind background" sprite pixel is hidden wherever the background pixel is opaque.
         // Screen-space mask of opaque background pixels (door frames excluded: they sit recessed behind sprites in 3D).
@@ -454,81 +506,102 @@ final class Renderer3D implements GLSurfaceView.Renderer {
             for (int y = 0; y < 8; y++) { int b = u8(f[CHR + bgBase + t * 16 + y]) | u8(f[CHR + bgBase + t * 16 + y + 8]); holes += 8 - Integer.bitCount(b); }
             shapedTile[t] = t < 0xA0 && !e && holes >= SHAPED_MIN;
         }
-        boolean[][] solid = new boolean[rows + 2][cols + 2], lava = new boolean[rows + 2][cols + 2], ball = new boolean[rows + 2][cols + 2],
-                    pass = new boolean[rows + 2][cols + 2], full = new boolean[rows + 2][cols + 2];
-        nTrans = 0;
-        lavaOk = true;
-        for (int i = 0; i < 32 && lavaOk; i++) lavaOk = u8(f[CHR + bgBase + 0xF0 * 16 + i]) == LAVA_PAT[i];
-        for (int r = -1; r <= rows; r++) for (int c = -1; c <= cols; c++) {
-            ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8);
-            solid[r + 1][c + 1] = ntT != 0xFF && ntT < 0xA0 && !emptyTile[ntT];
-            full[r + 1][c + 1] = solid[r + 1][c + 1] && !shapedTile[ntT];     // hides a neighbour's side face
-            lava[r + 1][c + 1] = isLava(ntT);
-            pass[r + 1][c + 1] = passable[ntT];
+        findLiquids(f);
+        // Which cells: the screen's, and with FILL SCREEN as far past it as the camera sees. r, c count from ty0, tx0.
+        int r0 = 0, r1 = rows, c0 = 0, c1 = cols;
+        float x00 = tx0 * 8 - ox, y00 = -(ty0 * 8 - oy), zfar = Math.min(zb, backZ);
+        if (fill) {
+            int up = (GR - 2 - rows) / 2, side = (GC - 2 - cols) / 2;
+            while (r0 > -up && rowSeen(mvp, y00 - (r0 - 1) * 8, zf, zfar, x00)) r0--;
+            while (r1 < rows + up && rowSeen(mvp, y00 - r1 * 8, zf, zfar, x00)) r1++;
+            for (int r = r0; r < r1; r++) {
+                int lo = 0, hi = 0;
+                if (rowSeen(mvp, y00 - r * 8, zf, zfar, x00)) { lo = rowLo; hi = rowHi; }
+                if (r >= 0 && r < rows) { if (lo > 0) lo = 0; if (hi < cols) hi = cols; }
+                if (lo < -side) lo = -side; if (hi > cols + side) hi = cols + side;
+                gLo[r - r0] = lo; gHi[r - r0] = hi;
+                if (lo < c0) c0 = lo; if (hi > c1) c1 = hi;
+            }
+        } else for (int r = r0; r < r1; r++) { gLo[r - r0] = c0; gHi[r - r0] = c1; }
+        int u0c = (ox & 255) >> 3, v0r = fdiv(oy % 240 + 8, 8);          // the cell at r 0, c 0, counted from the place's corner
+        for (int r = r0 - 1; r <= r1; r++) for (int c = c0 - 1; c <= c1; c++) {
+            boolean on = r >= 0 && r < rows && c >= 0 && c < cols; int t, p, k = 0, g = (r - r0 + 1) * GC + c - c0 + 1;
+            if (on || !fill) { ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8); t = ntT; p = ntP; } else { around.tile(u0c + c, v0r + r); t = around.outT; p = around.outP; }
+            if (on || fill) {                                            // else the picture ends here: its edge blocks get a side of their own
+                if (liquid[t] != 0) k = LIQUID;
+                else if (t < 0xA0 && !emptyTile[t]) k = SOLID | (shapedTile[t] ? 0 : FULL);        // full: hides a neighbour's side face
+                else if (passable[t]) k = PASS;
+            }
+            gT[g] = (byte) t; gP[g] = (byte) p; gK[g] = (byte) k;
         }
-        for (int r = -1; r < rows; r++) for (int c = -1; c < cols; c++) {       // item balls
-            ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8); if (ntT != 0x88) continue;
-            int p = ntP;
-            ntTile(f, (tx0 + c + 1) * 8, (ty0 + r) * 8); if (ntT != 0x89) continue;
-            ntTile(f, (tx0 + c) * 8, (ty0 + r + 1) * 8); if (ntT != 0x8A) continue;
-            ntTile(f, (tx0 + c + 1) * 8, (ty0 + r + 1) * 8); if (ntT != 0x8B) continue;
-            ball[r + 1][c + 1] = ball[r + 1][c + 2] = ball[r + 2][c + 1] = ball[r + 2][c + 2] = true;
-            solid[r + 1][c + 1] = solid[r + 1][c + 2] = solid[r + 2][c + 1] = solid[r + 2][c + 2] = false;
+        for (int r = r0 - 1; r < r1; r++) for (int c = c0 - 1; c < c1; c++) {       // item balls
+            int g = (r - r0 + 1) * GC + c - c0 + 1;
+            if (u8(gT[g]) != 0x88 || u8(gT[g + 1]) != 0x89 || u8(gT[g + GC]) != 0x8A || u8(gT[g + GC + 1]) != 0x8B) continue;
+            gK[g] = gK[g + 1] = gK[g + GC] = gK[g + GC + 1] = ITEM;
             float x0 = (tx0 + c) * 8 - ox, y0 = -((ty0 + r) * 8 - oy);
-            ball(x0 + 8, y0 - 7.5f, p, x0, y0);
+            ball(x0 + 8, y0 - 7.5f, gP[g], x0, y0);
         }
-        for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++) {
-            int wx = (tx0 + c) * 8, wy = (ty0 + r) * 8;
-            ntTile(f, wx, wy);
-            int t = ntT, p = ntP;
-            if (t == 0xFF || ball[r + 1][c + 1]) continue;
+        boolean far = fill && (r1 - r0) * (c1 - c0) > 3000;              // DIORAMA and FAR: cut-out blocks off screen get half the layers
+        boolean backOff = back.equals("off"), text = (f[0x74] & 15) == 3 && f[0x1D] == 0 && u8(f[0x10B]) != 0xFF;
+        nTrans = 0;
+        // A block's side is only built if it can face the eye (the rest would be culled anyway).
+        // Where the picture ends (no FILL SCREEN) the edge blocks get a side of their own, just inside the cut.
+        float ex0 = fill ? -1e6f : 0.02f, ex1 = fill ? 1e6f : 255.98f, ey0 = fill ? 1e6f : -8.02f, ey1 = fill ? -1e6f : -231.98f;
+        for (int r = r0; r < r1; r++) for (int c = gLo[r - r0]; c < gHi[r - r0]; c++) {
+            int g = (r - r0 + 1) * GC + c - c0 + 1, wx = (tx0 + c) * 8, wy = (ty0 + r) * 8, t = u8(gT[g]), p = gP[g], k = gK[g];
+            if (t == 0xFF || k == ITEM) continue;
             float x0 = wx - ox, x1 = x0 + 8, y0 = -(wy - oy), y1 = y0 - 8;
+            float sx0 = Math.max(x0, ex0), sx1 = Math.min(x1, ex1), sy0 = Math.min(y0, ey0), sy1 = Math.max(y1, ey1);     // where its sides stand
+            int kU = gK[g - GC], kD = gK[g + GC], kL = gK[g - 1], kR = gK[g + 1];
             uvRect(p, t);
-            if (lava[r + 1][c + 1]) {
+            if (k == LIQUID) {
                 // liquid volume: front face (wave pixels cut out), flat surface 2 px into the wave tile, open sides
                 quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1f, 2);
-                float ys = lava[r][c + 1] ? y0 : y0 - 2;
-                if (!lava[r][c + 1]) {
-                    float a = u0, b = v0, cc = u1, d = v1;
-                    uvRect(p, 0xF1);
+                float ys = kU == LIQUID ? y0 : Math.min(y0 - 2, sy0);
+                if (kU != LIQUID) {
+                    float ua = u0, va = v0, ub = u1, vb = v1;
+                    uvRect(p, liquid[t]);
                     quad(x0, ys, zf, x1, ys, zf, x1, ys, zb, x0, ys, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.92f, 0);
-                    u0 = a; v0 = b; u1 = cc; v1 = d;
+                    u0 = ua; v0 = va; u1 = ub; v1 = vb;
                 }
-                if (!lava[r + 1][c] && !solid[r + 1][c]) quad(x0, y1, zb, x0, y1, zf, x0, ys, zf, x0, ys, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.7f, 0);
-                if (!lava[r + 1][c + 2] && !solid[r + 1][c + 2]) quad(x1, y1, zf, x1, y1, zb, x1, ys, zb, x1, ys, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.7f, 0);
+                if ((kL & (LIQUID | SOLID)) == 0 && eyeX < sx0) quad(sx0, y1, zb, sx0, y1, zf, sx0, ys, zf, sx0, ys, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.7f, 0);
+                if ((kR & (LIQUID | SOLID)) == 0 && eyeX > sx1) quad(sx1, y1, zf, sx1, y1, zb, sx1, ys, zb, sx1, ys, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.7f, 0);
                 continue;
             }
             if ((t == 0xA0 || t == 0xA1) && !emptyTile[t]) {
                 // door frame (walkable): a frame set into the wall, shallow so Samus stays visible walking through
                 float zt = zb + D * 0.4f;
                 quad(x0, y1, zt, x1, y1, zt, x1, y0, zt, x0, y0, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.9f, 0);
-                if (!solid[r][c + 1]) quad(x0, y0, zt, x1, y0, zt, x1, y0, zb, x0, y0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.78f, 0);
-                if (!solid[r + 2][c + 1]) quad(x0, y1, zb, x1, y1, zb, x1, y1, zt, x0, y1, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.45f, 0);
-                if (!solid[r + 1][c]) quad(x0, y1, zb, x0, y1, zt, x0, y0, zt, x0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 0);
-                if (!solid[r + 1][c + 2]) quad(x1, y1, zt, x1, y1, zb, x1, y0, zb, x1, y0, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 0);
+                if ((kU & SOLID) == 0 && eyeY > sy0) quad(x0, sy0, zt, x1, sy0, zt, x1, sy0, zb, x0, sy0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.78f, 0);
+                if ((kD & SOLID) == 0 && eyeY < sy1) quad(x0, sy1, zb, x1, sy1, zb, x1, sy1, zt, x0, sy1, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.45f, 0);
+                if ((kL & SOLID) == 0 && eyeX < sx0) quad(sx0, y1, zb, sx0, y1, zt, sx0, y0, zt, sx0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 0);
+                if ((kR & SOLID) == 0 && eyeX > sx1) quad(sx1, y1, zt, sx1, y1, zb, sx1, y0, zb, sx1, y0, zt, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 0);
                 continue;
             }
-            if (pass[r + 1][c + 1] && nTrans < transCells.length / 2) {
+            if (k == PASS) {
                 // walk-through tile drawn like a solid one (hidden passages, pipes, but also bushes and other decor):
                 // the tile itself on the back wall, as in 2D, plus a faint see-through block (drawn later)
-                if (!back.equals("off")) quad(x0, y1, backZ, x1, y1, backZ, x1, y0, backZ, x0, y0, backZ, u0, v1, u1, v1, u1, v0, u0, v0, 0.62f, 1);
-                transCells[nTrans * 2] = r * 64 + c; transCells[nTrans * 2 + 1] = p << 8 | t; nTrans++; continue;
+                if (!backOff) quad(x0, y1, backZ, x1, y1, backZ, x1, y0, backZ, x0, y0, backZ, u0, v1, u1, v1, u1, v0, u0, v0, 0.62f, 1);
+                transCells[nTrans * 2] = r - r0; transCells[nTrans * 2 + 1] = c - c0; nTrans++; continue;
             }
-            if (!solid[r + 1][c + 1]) {
-                if (!back.equals("off") && !emptyTile[t]) quad(x0, y1, backZ, x1, y1, backZ, x1, y0, backZ, x0, y0, backZ, u0, v1, u1, v1, u1, v0, u0, v0, 0.62f, 1);
+            if ((k & SOLID) == 0) {
+                // TIME BOMB SET and the rest of the escape's text: at the front, at full brightness
+                if (text && t >= 0xDA && t <= 0xF4) quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1f, 2);
+                else if (!backOff && !emptyTile[t]) quad(x0, y1, backZ, x1, y1, backZ, x1, y0, backZ, x0, y0, backZ, u0, v1, u1, v1, u1, v0, u0, v0, 0.62f, 1);
                 continue;
             }
             if (shapedTile[t]) {
-                float step = Math.max(1f, D / 8f);                        // 8 layers through the block (overdraw stays modest)
+                // 8 layers through the block (overdraw stays modest)
+                float step = Math.max(1f, D / 8f) * (far && (r < -1 || r > rows || c < -1 || c > cols) ? 2 : 1);
                 for (float zz = zb + step / 2; zz < zf; zz += step) quad(x0, y1, zz, x1, y1, zz, x1, y0, zz, x0, y0, zz, u0, v1, u1, v1, u1, v0, u0, v0, 0.72f, 2);
                 quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1f, 2);
                 continue;
             }
             quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1f, 0);
-            if (!full[r][c + 1]) quad(x0, y0, zf, x1, y0, zf, x1, y0, zb, x0, y0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.86f, 0);
-            if (!full[r + 2][c + 1]) quad(x0, y1, zb, x1, y1, zb, x1, y1, zf, x0, y1, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.45f, 0);
-            if (!full[r + 1][c]) quad(x0, y1, zb, x0, y1, zf, x0, y0, zf, x0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.66f, 0);
-            if (!full[r + 1][c + 2]) quad(x1, y1, zf, x1, y1, zb, x1, y0, zb, x1, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.66f, 0);
+            if ((kU & FULL) == 0 && eyeY > sy0) quad(x0, sy0, zf, x1, sy0, zf, x1, sy0, zb, x0, sy0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.86f, 0);
+            if ((kD & FULL) == 0 && eyeY < sy1) quad(x0, sy1, zb, x1, sy1, zb, x1, sy1, zf, x0, sy1, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.45f, 0);
+            if ((kL & FULL) == 0 && eyeX < sx0) quad(sx0, y1, zb, sx0, y1, zf, sx0, y0, zf, sx0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.66f, 0);
+            if ((kR & FULL) == 0 && eyeX > sx1) quad(sx1, y1, zf, sx1, y1, zb, sx1, y0, zb, sx1, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.66f, 0);
         }
         // solid objects (doors, elevator, statues): slabs through the block depth, depth-tested with the blocks
         findSlabs(f, u8(f[0x74]) & 15);
@@ -538,14 +611,15 @@ final class Renderer3D implements GLSurfaceView.Renderer {
             uvRect(4 + (at & 3), t);
             float ua = (at & 0x40) != 0 ? u1 : u0, ub = (at & 0x40) != 0 ? u0 : u1, va = (at & 0x80) != 0 ? v1 : v0, vb = (at & 0x80) != 0 ? v0 : v1;
             float X0 = x, X1 = x + 8, Y0 = -y, Y1 = -y - 8;
+            float cut = platform[s] ? 1 : 0, vc = va + (vb - va) * cut / 8, Yc = Y0 - cut;   // the platform's top line is a 1 px highlight: at the front only
             for (float zz = zb + 0.5f; zz < zf; zz += 1f)
-                quad(X0, Y1, zz, X1, Y1, zz, X1, Y0, zz, X0, Y0, zz, ua, vb, ub, vb, ub, va, ua, va, 0.72f, 2);
+                quad(X0, Y1, zz, X1, Y1, zz, X1, Yc, zz, X0, Yc, zz, ua, vb, ub, vb, ub, vc, ua, vc, 0.72f, 2);
             quad(X0, Y1, zf, X1, Y1, zf, X1, Y0, zf, X0, Y0, zf, ua, vb, ub, vb, ub, va, ua, va, 1f, 2);
         }
         // backdrop plane, half-speed parallax. Texels are scaled for the plane's depth so one texel shows at the size
         // of one game pixel. 256x256 repeating texture.
         caveStart = nv; caveCount = 0;
-        if (cave && bdOk) {
+        if (cave && bdOk && f[0x1D] == 0) {       // not on the title, password, game over and ending screens
             float z = -D * 3 - 24, X0 = -1400, X1 = 1656, Yt = 900, Yb = -1300, k = 0.5f;
             float sc = (camDist - z) / camDist;
             float ua = (X0 - 128) / (256 * sc) + accX * k / 256f, ub = (X1 - 128) / (256 * sc) + accX * k / 256f;
@@ -556,14 +630,15 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         // see-through blocks (passable tiles that look solid), drawn blended after the scene
         transStart = nv;
         for (int i = 0; i < nTrans; i++) {
-            int r = transCells[i * 2] / 64, c = transCells[i * 2] % 64, p = transCells[i * 2 + 1] >> 8, t = transCells[i * 2 + 1] & 255;
+            int r = transCells[i * 2] + r0, c = transCells[i * 2 + 1] + c0, g = (r - r0 + 1) * GC + c - c0 + 1;
             float x0 = (tx0 + c) * 8 - ox, x1 = x0 + 8, y0 = -((ty0 + r) * 8 - oy), y1 = y0 - 8;
-            uvRect(p, t);
+            float sx0 = Math.max(x0, ex0), sx1 = Math.min(x1, ex1), sy0 = Math.min(y0, ey0), sy1 = Math.max(y1, ey1);
+            uvRect(gP[g], u8(gT[g]));
             quad(x0, y1, zf, x1, y1, zf, x1, y0, zf, x0, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 1.1f, 6);
-            if (!solid[r][c + 1] && !pass[r][c + 1]) quad(x0, y0, zf, x1, y0, zf, x1, y0, zb, x0, y0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.95f, 6);
-            if (!solid[r + 2][c + 1] && !pass[r + 2][c + 1]) quad(x0, y1, zb, x1, y1, zb, x1, y1, zf, x0, y1, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 6);
-            if (!solid[r + 1][c] && !pass[r + 1][c]) quad(x0, y1, zb, x0, y1, zf, x0, y0, zf, x0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.75f, 6);
-            if (!solid[r + 1][c + 2] && !pass[r + 1][c + 2]) quad(x1, y1, zf, x1, y1, zb, x1, y0, zb, x1, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.75f, 6);
+            if ((gK[g - GC] & (FULL | PASS)) == 0) quad(x0, sy0, zf, x1, sy0, zf, x1, sy0, zb, x0, sy0, zb, u0, v0, u1, v0, u1, v1, u0, v1, 0.95f, 6);
+            if ((gK[g + GC] & (FULL | PASS)) == 0) quad(x0, sy1, zb, x1, sy1, zb, x1, sy1, zf, x0, sy1, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.6f, 6);
+            if ((gK[g - 1] & (FULL | PASS)) == 0) quad(sx0, y1, zb, sx0, y1, zf, sx0, y0, zf, sx0, y0, zb, u0, v1, u1, v1, u1, v0, u0, v0, 0.75f, 6);
+            if ((gK[g + 1] & (FULL | PASS)) == 0) quad(sx1, y1, zf, sx1, y1, zb, sx1, y0, zb, sx1, y0, zf, u0, v1, u1, v1, u1, v0, u0, v0, 0.75f, 6);
         }
         transCount = nv - transStart;
         // Other sprites: cut-outs in the middle of the block depth, drawn last WITHOUT depth testing, so anything that
@@ -602,16 +677,23 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         hudStart = nv;
         float asp = 256f * 8 / 7 / 224f, rw = W, rh = W / asp;
         if (rh > H) { rh = H; rw = H * asp; }
-        float rx = (W - rw) / 2, ry = (H - rh) / 2, sx = rw / 256f, sy = rh / 224f;
-        for (int s = 0; s < 64; s++) {
-            int o = 0x200 + s * 4, y = u8(f[o]) + 1, t = u8(f[o + 1]), at = u8(f[o + 2]), x = u8(f[o + 3]);
-            if (y >= 240 || !isHud(y, t, x) || t == 0xFF) continue;
-            uvRect(4 + (at & 3), t);
-            float ua = (at & 0x40) != 0 ? u1 : u0, ub = (at & 0x40) != 0 ? u0 : u1, va = (at & 0x80) != 0 ? v1 : v0, vb = (at & 0x80) != 0 ? v0 : v1;
-            float X0 = rx + x * sx, X1 = rx + (x + 8) * sx, Y0 = ry + (y - 8) * sy, Y1 = ry + (y + 0) * sy;
-            quad(X0, Y1, 0, X1, Y1, 0, X1, Y0, 0, X0, Y0, 0, ua, vb, ub, vb, ub, va, ua, va, 1f, 4);
+        float sx = rw / 256f, sy = rh / 224f, ry = fill ? 0 : (H - rh) / 2;
+        int hudMin = 256;                                                     // the leftmost sprite of the status line
+        for (int s = 0; s < 64; s++) { int o = 0x200 + s * 4, y = u8(f[o]) + 1, x = u8(f[o + 3]); if (y < 240 && isHud(y, u8(f[o + 1]), x)) hudMin = Math.min(hudMin, x); }
+        float rx = fill ? Math.max(0, hudLeft + 4 * sx - (hudMin - 1) * sx) : (W - rw) / 2;    // filled: at the window's own corner, clear of any menu button
+        for (int k = fill ? 0 : 4; k < 5; k++) {           // 0-3: its outline, in black, for bright walls behind it
+            if (k == 4) hudText = nv;
+            for (int s = 0; s < 64; s++) {
+                int o = 0x200 + s * 4, y = u8(f[o]) + 1, t = u8(f[o + 1]), at = u8(f[o + 2]), x = u8(f[o + 3]);
+                if (y >= 240 || !isHud(y, t, x) || t == 0xFF) continue;
+                uvRect(4 + (at & 3), t);
+                float ua = (at & 0x40) != 0 ? u1 : u0, ub = (at & 0x40) != 0 ? u0 : u1, va = (at & 0x80) != 0 ? v1 : v0, vb = (at & 0x80) != 0 ? v0 : v1;
+                float X0 = rx + (x + HUD_DX[k]) * sx, X1 = X0 + 8 * sx, Y0 = ry + (y - 8 + HUD_DY[k]) * sy, Y1 = Y0 + 8 * sy;
+                quad(X0, Y1, 0, X1, Y1, 0, X1, Y0, 0, X0, Y0, 0, ua, vb, ub, vb, ub, va, ua, va, k == 4 ? 1f : 0f, 4);
+            }
         }
     }
+    private static final int[] HUD_DX = { -1, 1, 0, 0, 0 }, HUD_DY = { 0, 0, -1, 1, 0 };
 
     @Override public void onDrawFrame(GL10 unused) {
         synchronized (lock) {
@@ -621,8 +703,11 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         view(f);
         buildAtlas(f);
         followScroll();
-        buildScene(f);
-        if (cave) buildBackdrop(f);    // after buildScene: uses its emptyTile[]; the plane shows from the next frame
+        byte[] r = rom;
+        if (r != null && r != around.loaded()) around.load(r);
+        fill = wide && around.place(f, ox, oy);
+        if (fill) { fillMiss = 0; setFilling(true); }
+        else if (!wide || f[0x1D] != 0 || ++fillMiss > 30) setFilling(false);      // not for the moment a room loads
 
         // camera eases toward the preset
         float[] pr = preset(camPreset);
@@ -650,6 +735,8 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         stretch[0] = 8f / 7f; stretch[12] = 128 - 128 * 8f / 7f;     // NES pixels are 8:7
         Matrix.multiplyMM(tmp, 0, viewM, 0, stretch, 0);
         Matrix.multiplyMM(mvp, 0, proj, 0, tmp, 0);
+        buildScene(f, mvp, 128 + (ex - 128) * 7 / 8, ey);
+        if (cave) buildBackdrop(f);    // after buildScene: uses its emptyTile[]; the plane shows from the next frame
 
         if (fb.capacity() < nv * 7) fb = ByteBuffer.allocateDirect(verts.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
         fb.clear(); fb.put(verts, 0, nv * 7); fb.position(0);
@@ -663,7 +750,7 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         GLES20.glEnableVertexAttribArray(aKind); GLES20.glVertexAttribPointer(aKind, 1, GLES20.GL_FLOAT, false, stride, 24);
         GLES20.glUniformMatrix4fv(uMvp, 1, false, mvp, 0);
         GLES20.glUniform3f(uBg, br, bg, bb);
-        GLES20.glUniform1i(uEdge, 1);                         // clip to the NES screen window
+        GLES20.glUniform1i(uEdge, fill ? 2 : 1);              // clip to the NES screen window, unless it's carried on past it
         GLES20.glUniform1f(uLightOn, light ? lightAmt : 0);
         GLES20.glUniform2f(uLight, lightX, lightY);
         GLES20.glUniform3f(uTint, tint[0], tint[1], tint[2]);
@@ -685,7 +772,8 @@ final class Renderer3D implements GLSurfaceView.Renderer {
             GLES20.glUniform1i(uMode, 0); GLES20.glUniform1f(uAlpha, 0.42f);
             GLES20.glEnable(GLES20.GL_BLEND); GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
             GLES20.glDepthMask(false);
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, transStart, transCount);
+            GLES20.glCullFace(GLES20.GL_FRONT); GLES20.glDrawArrays(GLES20.GL_TRIANGLES, transStart, transCount);    // their far insides first, or they look open
+            GLES20.glCullFace(GLES20.GL_BACK); GLES20.glDrawArrays(GLES20.GL_TRIANGLES, transStart, transCount);
             GLES20.glDepthMask(true); GLES20.glDisable(GLES20.GL_BLEND); GLES20.glUniform1f(uAlpha, 1f);
         }
         if (hudStart > spriteStart) {   // sprites (after the see-through blocks, so Samus shows clearly inside them)
@@ -700,9 +788,17 @@ final class Renderer3D implements GLSurfaceView.Renderer {
             GLES20.glDisable(GLES20.GL_DEPTH_TEST);
             GLES20.glDisable(GLES20.GL_CULL_FACE);
             GLES20.glUniformMatrix4fv(uMvp, 1, false, ortho, 0);
+            if (hudText > hudStart) { GLES20.glUniform1i(uMode, 0); GLES20.glDrawArrays(GLES20.GL_TRIANGLES, hudStart, hudText - hudStart); }
             GLES20.glUniform1i(uMode, 2);
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, hudStart, nv - hudStart);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, hudText, nv - hudText);
         }
+    }
+
+    private void setFilling(boolean on) {
+        if (filling == on) return;
+        filling = on;
+        Runnable r = onFilling;
+        if (r != null) r.run();
     }
 
     private static float[] preset(String n) {
@@ -734,12 +830,13 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         // h is the nametable along the scroll direction. In side-scrolling rooms the vertical nametable bit can be
         // set while the screen doesn't scroll vertically (mirrored), so the height is also tried modulo 240.
         for (int k = 0; k < 4; k++) {
-            int sx = Math.floorMod(X + ((k & 1) == 0 ? 256 * h : 0) - ox, 512);
-            int sy = Math.floorMod(Y + ((k & 1) == 1 ? 240 * h : 0) - oy, 480);
+            int sx = fmod(X + ((k & 1) == 0 ? 256 * h : 0) - ox, 512);
+            int sy = fmod(Y + ((k & 1) == 1 ? 240 * h : 0) - oy, 480);
             if (k >= 2) sy %= 240;
             if (sx < 256 && sy < 240) return new int[] { sx, sy };
         }
         return null;
     }
-    private static int fdiv(int a, int b) { int q = a / b; if ((a % b != 0) && ((a < 0) != (b < 0))) q--; return q; }
+    static int fmod(int a, int b) { int m = a % b; return m < 0 ? m + b : m; }      // Math.floorMod needs Android 7
+    static int fdiv(int a, int b) { int q = a / b; if ((a % b != 0) && ((a < 0) != (b < 0))) q--; return q; }
 }

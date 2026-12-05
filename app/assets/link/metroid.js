@@ -3,8 +3,8 @@
   var M = {};
   M.AREAS = ['BRINSTAR', 'NORFAIR', 'KRAID', 'TOURIAN', 'RIDLEY'];
   M.ROM = { font: 0x1B4D0, sprites: 0x18010, worldMap: 0x254E, itemData: 0x1039, frames: 0x461B, places: 0x46EF, bank1: 0x4010 };
-  // RAM reads polled each tick: [name, addr, len]
-  M.SPEC = [['mode', 0x1D, 2], ['frame', 0x2D, 1], ['map', 0x4F, 2], ['area', 0x74, 1], ['mbHits', 0x99, 1], ['health', 0x106, 2], ['escape', 0x10A, 2],
+  // RAM reads polled each tick: [name, addr, len]. mode: $1D GameMode, $1E MainRoutine, $1F TitleRoutine
+  M.SPEC = [['mode', 0x1D, 3], ['frame', 0x2D, 1], ['map', 0x4F, 2], ['area', 0x74, 1], ['mbHits', 0x99, 1], ['health', 0x106, 2], ['escape', 0x10A, 2],
             ['stats', 0x6877, 10], ['ending', 0x6883, 1], ['endType', 0x6872, 1], ['unique', 0x6886, 0x77], ['bailey', 0x69B3, 1]];
   M.specString = function () { return M.SPEC.map(function (s) { return s[1].toString(16) + ':' + s[2]; }).join(','); };
   M.parse = function (hex) {

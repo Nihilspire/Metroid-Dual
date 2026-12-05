@@ -7,6 +7,7 @@
   var RA = !!(window.Native && Native.raStatus);     // Metroid Link fork: the game runs in RetroArch (network commands)
   var cv = document.getElementById('c'), ctx = cv.getContext('2d');
   var W = 256, H = 240, layout = {}, tabs = [], tab = 'map', buttons = [];
+  var ROW = 14;            // option rows and tabs: at least 48 dp (CSS px) tall, for fingers
   var BEAM_BIT = { 2: 0x04, 6: 0x40, 7: 0x80 };   // long, wave, ice beam: SamusGear ($6878) bits
   var beams = [];
   var rom = null, items = null, worldMap = null, spr = null, liveChr = null, totals = { tanks: 0, missiles: 0 };
@@ -59,7 +60,9 @@
     if (r >= 1) { H = 240; W = Math.max(256, Math.round(240 * r)); } else { W = 256; H = Math.round(256 / r); }
     cv.width = W; cv.height = H;
     ctx.imageSmoothingEnabled = false;
-    var tabH = 14;
+    var sc = innerHeight / Math.max(1, H);
+    ROW = Math.max(14, Math.ceil(48 / sc));
+    var tabH = ROW;
     layout = { tabY: H - tabH };
     if (W >= 300) {                       // landscape: status column on the left
       layout.a = { x: 4, y: 4 }; layout.b = { x: 4, y: 88 };
@@ -86,7 +89,11 @@
     if (!rom && window.Native && tickN % 15 === 1) loadRom();
     var hex = window.Native && Native.running() ? Native.mem(M.specString()) : '';
     ram = hex ? M.parse(hex) : null;
-    inGame = !!ram && ram.mode[0] === 0 && ram.mode[1] >= 3 && ram.mode[1] <= 5;
+    // A game is loaded from its first routine past the RAM clear (8, Samus's entrance; 3 when the page opens mid-game) until the
+    // title. Before that RAM is junk for a few frames (all FF, then all 0: the escape timer reads 000). After it everything counts:
+    // 9 is an item's jingle and Samus dying, 4 to 7 game over, the password and the ending's first frame.
+    if (!ram || ram.mode[0] !== 0) { inGame = false; clockHold = clk = null; }
+    else if (ram.mode[1] >= 3) inGame = true;
     if (ram && inGame && ram.mode[1] === 3) {
       var idx = (ram.map[0] & 31) * 32 + (ram.map[1] & 31), a = String(ram.area[0] & 15);
       // Only mark a cell for the area it really belongs to: when an elevator switches area, Samus is still in the old
@@ -108,11 +115,12 @@
     buttons = []; mapBox = null;
     if (!ram || !rom) { idle(); return; }
     if (ram.ending[0] === 1) { missionReport(); return; }
-    if (ram.mode[0] !== 0) { idle('TITLE SCREEN', 'PRESS START'); return; }     // RAM holds no game yet
+    if (!inGame) { var q = quietScreen(); idle(q[0], q[1]); return; }     // RAM holds no game yet
     report = null;
-    if (!layout.small || tab === 'status') { blockA(layout.a.x, layout.a.y); blockB(layout.b.x, layout.b.y); }
+    var whole = tab === 'options' && statesView && !RA;           // the SAVE STATES page takes the whole page; the status waits
+    if (!whole && (!layout.small || tab === 'status')) { blockA(layout.a.x, layout.a.y); blockB(layout.b.x, layout.b.y); }
     if (tab !== 'status') {
-      var p = layout.pane;
+      var p = whole ? { x: 0, y: 2, w: W, h: layout.tabY - 4 } : layout.pane;
       if (!layout.small) frameBox(p.x, p.y, p.w, p.h);
       if (tab === 'map') drawMap(p);
       else if (tab === 'password') drawPassword(p);
@@ -138,6 +146,15 @@
     if (!rom && RA && Native.pickRom) buttons.push({ x: 0, y: 0, w: W, h: H, fn: function () { Native.pickRom(); } });
     if (!subOverride && rom && RA) { var st = Native.raStatus().split('|'); sub = st[0]; if (st[1]) G.textC(ctx, st[1], W / 2, cy + 76, C.grey); }
     G.textC(ctx, sub, W / 2, cy + 60, C.lgrey);
+  }
+
+  // What the game shows while no game runs: $1D 1 is the title mode, $1F its routine (17-18 the password entry), and $1E 4
+  // after a game over, while it shows the password (1C, 19, 1A; START then carries on).
+  function quietScreen() {
+    var m = ram.mode;
+    if (m[0] === 1 && m[1] === 4 && (m[2] === 0x19 || m[2] === 0x1A || m[2] === 0x1C)) return ['GAME OVER', 'PRESS START TO CONTINUE'];
+    if (m[0] === 1 && (m[2] === 0x17 || m[2] === 0x18)) return ['PASSWORD', 'TYPE IT IN ON THE GAME'];
+    return ['TITLE SCREEN', 'PRESS START'];
   }
 
   function frameBox(x, y, w, h) {
@@ -186,7 +203,14 @@
       G.meta(ctx, spr, g.tiles, x + k * 16, y + 58, own ? ip : DIM);
     });
   }
-  var lastGear = -1, lastName = '', lastAt = 0, clockHold = null;
+  var lastGear = -1, lastName = '', lastAt = 0, clockHold = null, clk = null;
+  // FrameCount within an age tick, never going back. It wraps to 0 a frame before the age ticks, and it runs on without the age
+  // while the game waits (a pause, a jingle), so after one it can be behind where the clock already was. Each tick starts anew.
+  function clockFrame(age, frame) {
+    var t = age.join();
+    if (!clk || clk.t !== t) clk = { t: t, f: frame }; else if (frame > clk.f) clk.f = frame;
+    return clk.f;
+  }
   function nameOfLast(st) {
     if (lastGear >= 0 && st.gear !== lastGear) {
       var gained = st.gear & ~lastGear;
@@ -222,8 +246,11 @@
       // The clock runs from the age counter + FrameCount; it holds still while the game is paused or not running
       // (FrameCount keeps counting there but the age doesn't).
       var running = inGame && ram.mode[1] === 3;
-      var secs = M.playSeconds(st.age, ram.frame[0]), end = M.ending(st.age, ram.frame[0]);
-      if (running || clockHold == null) clockHold = { secs: secs, end: end }; else { secs = clockHold.secs; end = clockHold.end; }
+      if (running || clockHold == null) {
+        var cf = clockFrame(st.age, ram.frame[0]);
+        clockHold = { secs: M.playSeconds(st.age, cf), end: M.ending(st.age, cf) };
+      }
+      var secs = clockHold.secs, end = clockHold.end;
       G.text(ctx, 'TIME', x, y + 64, C.lgrey); G.textR(ctx, hms(secs), x + 124, y + 64, C.white);
       G.text(ctx, 'ENDING ' + end.rank, x, y + 74, end.rank >= 4 ? C.yellow : C.lgrey);
       if (end.secondsLeft != null) G.textR(ctx, hms(end.secondsLeft), x + 124, y + 74, C.grey);
@@ -484,27 +511,44 @@
     // tap the map to switch between the close-up and the whole map
     mapBox = { x: p.x, y: p.y, w: p.w, h: areaH + 2, near: near };   // taps and drags here: see the pointer handlers
     if (inGame && !opts.tapped) G.textR(ctx, 'TAP: WHOLE MAP', p.x + p.w - 4, p.y + areaH - 8, ZM.dim);   // until the first tap
-    var ly = p.y + p.h - textH;
+    var ly = p.y + p.h - textH, dir = '';
     if (gd && ly + 8 <= p.y + p.h) {
       G.text(ctx, 'NEXT', p.x + 4, ly, C.orange);
       G.text(ctx, gd.name, p.x + 40, ly, C.yellow);
-      var dir = '';
       if (gd.target && inGame) {
         var dx = gd.target.x - (ram.map[1] & 31), ddy = gd.target.y - (ram.map[0] & 31);
         dir = (dx ? (dx > 0 ? '>' : '<') + Math.abs(dx) : '') + (dx && ddy ? ' ' : '') + (ddy ? (ddy > 0 ? 'v' : '^') + Math.abs(ddy) : '');
         if (!dx && !ddy) dir = 'HERE';
       }
-      if (dir) G.textR(ctx, dir, p.x + p.w - 4, ly, C.white);
+      // the direction goes on the first line with room for it (at 4:3 a long name fills its own)
+      var putDir = function (end) {
+        if (!dir || p.x + p.w - 4 - dir.length * 8 < end) return;
+        G.textR(ctx, dir, p.x + p.w - 4, ly, C.white); dir = '';
+      };
+      putDir(p.x + 40 + gd.name.length * 8);
       ly += 10;
       var hint = gd.hint;
       if (inGame && gd.area >= 0 && gd.area !== ((ram.area[0] & 15) % 5)) hint = 'ELEVATOR TO ' + M.AREAS[gd.area];
-      if (hint && ly + 8 <= p.y + p.h) { G.text(ctx, hint.substr(0, Math.floor((p.w - 8) / 8)), p.x + 4, ly, C.lgrey); ly += 10; }
+      wrap(hint, Math.floor((p.w - 8) / 8)).forEach(function (t) {         // a second line takes the place of ROOMS
+        if (ly + 8 > p.y + p.h) return;
+        G.text(ctx, t, p.x + 4, ly, C.lgrey); putDir(p.x + 12 + t.length * 8); ly += 10;
+      });
     }
     if (ly + 8 <= p.y + p.h) {
       var n = 0; for (i = 0; i < 1024; i++) if (visited[i] !== '.') n++;
       G.text(ctx, 'ROOMS ' + n, p.x + 4, ly, C.lgrey);
-      if (inGame) G.textR(ctx, pad((ram.map[1] & 31).toString(16).toUpperCase(), 2) + ',' + pad((ram.map[0] & 31).toString(16).toUpperCase(), 2), p.x + p.w - 4, ly, C.grey);
+      if (dir) G.textR(ctx, dir, p.x + p.w - 4, ly, C.white);
+      else if (inGame) G.textR(ctx, pad((ram.map[1] & 31).toString(16).toUpperCase(), 2) + ',' + pad((ram.map[0] & 31).toString(16).toUpperCase(), 2), p.x + p.w - 4, ly, C.grey);
     }
+  }
+  /** s in lines of up to n letters, broken between words */
+  function wrap(s, n) {
+    var out = [], line = '';
+    (s || '').split(' ').forEach(function (w) {
+      if (line && line.length + 1 + w.length > n) { out.push(line); line = w; } else line = line ? line + ' ' + w : w;
+    });
+    if (line) out.push(line);
+    return out;
   }
   function isOpen(x, y) { return x >= 0 && y >= 0 && x < 32 && y < 32 && visited[y * 32 + x] !== '.'; }
 
@@ -544,21 +588,26 @@
 
   // ------------------------------------------------------------------ options
   // OPTIONS: save states, map, 3D. Longer than the pane on small screens, so it scrolls (drag); taps run on release.
-  var optScroll = 0, optContentH = 0, optPane = null, slotArm = null, optMsg = '', optMsgT = 0;
+  var optScroll = 0, optContentH = 0, optPane = null, slotArm = null, optMsg = '', optMsgT = 0, statesView = false;
   function drawOptions(p) {
     optPane = p;
+    if (statesView && !RA) { drawStates(p); return; }
     ctx.save(); ctx.beginPath(); ctx.rect(p.x + 1, p.y + 1, p.w - 2, p.h - 2); ctx.clip();
     var x = p.x + 8, y0 = p.y + 8 - optScroll, y = y0;
     var vis = function (yy) { return yy > p.y && yy + 8 < p.y + p.h; };
     // --- save states
-    G.text(ctx, 'SAVE STATES', x, y, C.orange);
-    if (optMsgT > tickN) G.textR(ctx, optMsg, x + p.w - 16, y, C.green);
-    y += 14;
     var slots = [];
-    if (DUAL && Native.slots) { try { slots = JSON.parse(Native.slots()); } catch (e) {} }
+    if (DUAL && !RA) {                    // the Dual: one row opens the SAVE STATES page (DUAL PLAYBOOK 12-save-states.md)
+      optionV(vis, 'SAVE STATES', '>', x, y, p.w, function () { statesView = true; slotArm = null; optScroll = 0; }); y += ROW;
+    } else {
+      G.text(ctx, 'SAVE STATES', x, y, C.orange);
+      if (optMsgT > tickN) G.textR(ctx, optMsg, x + p.w - 16, y, C.green);
+      y += 14;
+      if (DUAL && Native.slots) { try { slots = JSON.parse(Native.slots()); } catch (e) {} }
+    }
     // 2x2 cards: screenshot, slot number + time, then big SAVE / LOAD buttons (one column on narrow panes)
     var cols = p.w >= 170 ? 2 : 1, gap = 6, cw = Math.floor((p.w - 16 - gap * (cols - 1)) / cols);
-    var tw = cw - 4, th = Math.round(tw * 0.75), bh = 18, ch = th + 14 + bh + 8;
+    var tw = cw - 4, th = Math.round(tw * 0.75), bh = Math.max(18, ROW), ch = th + 14 + bh + 8;
     slots.forEach(function (sl, i) {
       var cx = x - 4 + (i % cols) * (cw + gap), cy = y + Math.floor(i / cols) * (ch + gap);
       var d = sl.time ? new Date(sl.time) : null;
@@ -591,40 +640,41 @@
     y += 6;
     // --- map
     G.text(ctx, 'MAP', x, y, C.orange); y += 14;
-    optionV(vis, 'ALL ROOMS', opts.reveal ? 'ON' : 'OFF', x, y, p.w, function () { opts.reveal = !opts.reveal; save('md.opts', opts); }); y += 14;
-    optionV(vis, 'GUIDE', opts.guide ? 'ON' : 'OFF', x, y, p.w, function () { opts.guide = !opts.guide; save('md.opts', opts); }); y += 14;
-    optionV(vis, 'MAP ZOOM', opts.zoom === 'whole' ? 'WHOLE' : 'CLOSE', x, y, p.w, function () { opts.zoom = opts.zoom === 'whole' ? 'near' : 'whole'; mapPan.x = mapPan.y = 0; save('md.opts', opts); }); y += 14;
+    optionV(vis, 'ALL ROOMS', opts.reveal ? 'ON' : 'OFF', x, y, p.w, function () { opts.reveal = !opts.reveal; save('md.opts', opts); }); y += ROW;
+    optionV(vis, 'GUIDE', opts.guide ? 'ON' : 'OFF', x, y, p.w, function () { opts.guide = !opts.guide; save('md.opts', opts); }); y += ROW;
+    optionV(vis, 'MAP ZOOM', opts.zoom === 'whole' ? 'WHOLE' : 'CLOSE', x, y, p.w, function () { opts.zoom = opts.zoom === 'whole' ? 'near' : 'whole'; mapPan.x = mapPan.y = 0; save('md.opts', opts); }); y += ROW;
     optionV(vis, 'ITEMS', opts.markers.toUpperCase(), x, y, p.w, function () {
       opts.markers = { explored: 'all', all: 'off', off: 'explored' }[opts.markers]; save('md.opts', opts);
-    }); y += 14;
+    }); y += ROW;
     optionV(vis, confirmClear > tickN ? 'TAP AGAIN' : 'CLEAR MAP', '', x, y, p.w, function () {
       if (confirmClear > tickN) { for (var i = 0; i < 1024; i++) visited[i] = '.'; store.setItem('md.visited', visited.join('')); confirmClear = 0; }
       else confirmClear = tickN + 45;
-    }); y += 14;
+    }); y += ROW;
     // --- 3D
     if (DUAL && Native.settings3d) {
       var s3 = {}; try { s3 = JSON.parse(Native.settings3d()); } catch (e) {}
       var set3 = function (k, v) { Native.set3d(k, String(v)); };
       y += 6; G.text(ctx, '3D VIEW', x, y, C.orange); y += 14;
-      optionV(vis, '3D', s3.dev3d ? 'ON' : 'OFF', x, y, p.w, function () { set3('dev3d', !s3.dev3d); }); y += 14;
+      optionV(vis, '3D', s3.dev3d ? 'ON' : 'OFF', x, y, p.w, function () { set3('dev3d', !s3.dev3d); }); y += ROW;
       optionV(vis, 'CAMERA', String(s3.cam3d || 'tilt').toUpperCase(), x, y, p.w, function (d) {
         var l = ['tilt', 'diorama', 'side', 'low', 'far'], i = l.indexOf(s3.cam3d || 'tilt');
-        set3('cam3d', l[(i + (d < 0 ? l.length - 1 : 1)) % l.length]); }); y += 14;
+        set3('cam3d', l[(i + (d < 0 ? l.length - 1 : 1)) % l.length]); }); y += ROW;
       optionV(vis, 'DEPTH  - +', String(s3.depth3d || 16), x, y, p.w, function (d) {
-        set3('depth3d', Math.max(4, Math.min(48, (s3.depth3d || 16) + (d < 0 ? -4 : 4)))); }); y += 14;
-      optionV(vis, 'BORDERS', s3.border3d !== false ? 'ON' : 'OFF', x, y, p.w, function () { set3('border3d', !(s3.border3d !== false)); }); y += 14;
-      optionV(vis, 'BACKDROP', s3.cave3d !== false ? 'ON' : 'OFF', x, y, p.w, function () { set3('cave3d', !(s3.cave3d !== false)); }); y += 14;
+        set3('depth3d', Math.max(4, Math.min(48, (s3.depth3d || 16) + (d < 0 ? -4 : 4)))); }); y += ROW;
+      optionV(vis, 'FILL SCREEN', s3.wide3d !== false ? 'ON' : 'OFF', x, y, p.w, function () { set3('wide3d', !(s3.wide3d !== false)); }); y += ROW;
+      optionV(vis, 'BORDERS', s3.border3d !== false ? 'ON' : 'OFF', x, y, p.w, function () { set3('border3d', !(s3.border3d !== false)); }); y += ROW;
+      optionV(vis, 'BACKDROP', s3.cave3d !== false ? 'ON' : 'OFF', x, y, p.w, function () { set3('cave3d', !(s3.cave3d !== false)); }); y += ROW;
     }
     y += 6;
     if (RA) {
       y += 6; G.text(ctx, 'RETROARCH', x, y, C.orange); y += 14;
       var host = Native.raHost();
-      if (Native.raSetHost) { optionV(vis, 'HOST', host.length > 16 ? host.substr(0, 16) : host, x, y, p.w, function () { Native.raSetHost(); }); y += 14; }
+      if (Native.raSetHost) { optionV(vis, 'HOST', host.length > 16 ? host.substr(0, 16) : host, x, y, p.w, function () { Native.raSetHost(); }); y += ROW; }
       else { G.text(ctx, 'HOST', x, y, C.white); G.textR(ctx, host, x + p.w - 16, y, C.blue); y += 14; }
-      if (Native.pickRom) { optionV(vis, 'CHANGE ROM', '', x, y, p.w, function () { Native.pickRom(); }); y += 14; }
+      if (Native.pickRom) { optionV(vis, 'CHANGE ROM', '', x, y, p.w, function () { Native.pickRom(); }); y += ROW; }
     }
-    if (DUAL) { optionV(vis, RA ? 'RETROARCH MENU' : 'PAUSE GAME', '', x, y, p.w, function () { Native.menu(); }); y += 14; }
-    if (DUAL && Native.overlay && Native.overlay()) { optionV(vis, 'BACK TO GAME', '', x, y, p.w, function () { Native.close(); }); y += 14; }
+    if (DUAL) { optionV(vis, RA ? 'RETROARCH MENU' : 'PAUSE GAME', '', x, y, p.w, function () { Native.menu(); }); y += ROW; }
+    if (DUAL && Native.overlay && Native.overlay()) { optionV(vis, 'BACK TO GAME', '', x, y, p.w, function () { Native.close(); }); y += ROW; }
     G.text(ctx, (RA ? 'METROID LINK ' : 'METROID DUAL ') + (DUAL ? Native.version() : ''), x, y + 4, C.grey);
     y += 16;
     optContentH = y - y0;
@@ -638,11 +688,16 @@
       ctx.fillStyle = C.blue; ctx.fillRect(p.x + p.w - 4, Math.round(ty), 2, Math.round(th));
     }
   }
-  function optionV(vis, label, value, x, y, w, fn) { if (vis(y)) option(label, value, x, y, w, fn); else { G.text(ctx, label, x, y, C.white); if (value) G.textR(ctx, value, x + w - 16, y, C.blue); } }
+  // An option row: the band y-3 .. y-3+ROW is its touch target, the words centred in it
+  function optionV(vis, label, value, x, y, w, fn) {
+    var ty = y + ((ROW - 14) >> 1);
+    if (vis(ty)) option(label, value, x, y, w, fn); else { G.text(ctx, label, x, ty, C.white); if (value) G.textR(ctx, value, x + w - 16, ty, C.blue); }
+  }
   function option(label, value, x, y, w, fn) {
-    G.text(ctx, label, x, y, C.white);
-    if (value) G.textR(ctx, value, x + w - 16, y, C.blue);
-    buttons.push({ x: x - 4, y: y - 3, w: w - 8, h: 14, fn: fn });
+    var ty = y + ((ROW - 14) >> 1);
+    G.text(ctx, label, x, ty, C.white);
+    if (value) G.textR(ctx, value, x + w - 16, ty, C.blue);
+    buttons.push({ x: x - 4, y: y - 3, w: w - 8, h: ROW, fn: fn });
   }
   function bigButton(label, x, y, w, h, hot, fn) {
     ctx.fillStyle = hot ? '#3a1800' : C.navy; ctx.fillRect(x, y, w, h);
@@ -669,6 +724,105 @@
 
   // ------------------------------------------------------------------ tabs
   var TAB_NAMES = { status: 'STATUS', map: 'MAP', password: 'PASSWORD', options: 'OPTIONS' };
+  // SAVE STATES in the Dual: four cards that fit the pane (2x2; one row on a pane over 3:1, one column on a narrow portrait one),
+  // each with its picture, SLOT n, the date, SAVE and LOAD; the same rules as the pause menu. BACK returns to OPTIONS.
+  var MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+  function when(t) {
+    if (!t) return 'EMPTY';
+    var d = new Date(t), now = new Date(), yd = new Date(now.getTime() - 864e5), hm = d.getHours() + ':' + pad(d.getMinutes(), 2);
+    if (d.toDateString() === now.toDateString()) return 'TODAY ' + hm;
+    if (d.toDateString() === yd.toDateString()) return 'YESTERDAY ' + hm;
+    return MONTHS[d.getMonth()] + ' ' + d.getDate() + ' ' + hm;
+  }
+
+  // One card's picture and words. Wide cards put the picture left of SLOT n, the date (on two rows if need be) and the buttons;
+  // others put the picture on top; very narrow ones lay SLOT n and the date over the picture. The picture keeps the NES frame's
+  // 4:3; a used slot without one shows the game's logo, dimmed (never a blank box). Returns where the two buttons go.
+  function cardBody(x, y, cw, ch, n, t, im, bh, focus) {
+    var date = when(t), sp = date.lastIndexOf(' '), day = date.substr(0, sp), hm = date.substr(sp + 1), px, py, pw, ph;
+    var dc = t ? C.white : C.lgrey, sc = focus ? C.orange : C.lgrey, BTNS = 92;      // two buttons of SURE? and their gap
+    var picture = function () {
+      if (ph < 8 || pw < 8) return;
+      ctx.fillStyle = '#000'; ctx.fillRect(px, py, pw, ph);
+      if (im) { ctx.drawImage(im, px, py, pw, ph); return; }
+      var col = t ? G.css(0x17) : C.grey, cx = px + pw / 2, cy = py + ph / 2;
+      if (!t) G.textC(ctx, 'EMPTY', cx, cy - 4, col);
+      else if (pw >= 60) G.textC(ctx, 'METROID', cx, cy - 4, col);
+      else { G.textC(ctx, 'MET', cx, cy - 9, col); G.textC(ctx, 'ROID', cx, cy + 1, col); }        // the logo on two rows in a small picture
+    };
+    var maxPw = Math.round((ch - 6) * 4 / 3), whole = Math.max(92, Math.max(6, date.length) * 8 + 6), split = Math.max(BTNS, Math.max(6, day.length, hm.length) * 8 + 6);
+    var pw1 = Math.min(maxPw, cw - 9 - whole), pw2 = Math.min(maxPw, cw - 9 - split);
+    if (cw >= ch * 1.6 && (pw1 >= 40 || pw2 >= 40)) {                       // picture left, words and buttons right
+      var two = pw1 >= 40 || !t; pw = two ? pw1 : pw2; ph = Math.round(pw * 3 / 4); px = x + 3; py = y + Math.round((ch - ph) / 2); picture();
+      var tx = px + pw + 6;
+      G.text(ctx, 'SLOT ' + n, tx, y + 4, sc);
+      if (two) G.text(ctx, date, tx, y + 14, dc); else { G.text(ctx, day, tx, y + 14, dc); G.text(ctx, hm, tx, y + 24, dc); }
+      return { bx: tx, bw: x + cw - 3 - tx, by: y + ch - 3 - bh };
+    }
+    var room = Math.floor((cw - 8) / 8);
+    if (cw >= 84) {                                                          // picture on top, then SLOT n and the date
+      var lines = 6 + 1 + date.length <= room ? 1 : date.length <= room ? 2 : 3;
+      ph = Math.max(0, ch - 3 - lines * 10 - bh - 6); pw = Math.round(ph * 4 / 3);
+      if (pw > cw - 6) { pw = cw - 6; ph = Math.round(pw * 3 / 4); }
+      px = x + Math.round((cw - pw) / 2); py = y + 3; picture();
+      var ty = py + ph + 3;
+      G.text(ctx, 'SLOT ' + n, x + 4, ty, sc);
+      if (lines === 1) G.textR(ctx, date, x + cw - 4, ty, dc);
+      else if (lines === 2) G.text(ctx, date, x + 4, ty + 10, dc);
+      else { G.text(ctx, day, x + 4, ty + 10, dc); G.text(ctx, hm, x + 4, ty + 20, dc); }
+      return { bx: x + 3, bw: cw - 6, by: y + ch - 3 - bh };
+    }
+    var ah = ch - bh - 9;                                                    // very narrow: the words over the picture
+    pw = Math.min(cw - 6, Math.round(ah * 4 / 3)); ph = Math.round(pw * 3 / 4); px = x + Math.round((cw - pw) / 2); py = y + 3 + Math.round((ah - ph) / 2); picture();
+    var band = function (s, yy, col) { ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(x + 2, yy - 1, cw - 4, 10); G.textR(ctx, s, x + cw - 4, yy, col); };
+    ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(x + 2, y + 3, cw - 4, 10); G.text(ctx, 'SLOT ' + n, x + 4, y + 4, sc);
+    if (t) { if (date.length <= room) band(date, y + 3 + ah - 9, dc); else { band(day, y + 3 + ah - 19, dc); band(hm, y + 3 + ah - 9, dc); } }
+    return { bx: x + 3, bw: cw - 6, by: y + ch - 3 - bh };
+  }
+  function drawStates(p) {
+    var slots = []; try { slots = JSON.parse(Native.slots()); } catch (e) {}
+    var armedOf = function (n, act) { return slotArm && slotArm.n === n && slotArm.act === act && slotArm.until > tickN; };
+    if (slotArm && slotArm.until <= tickN) slotArm = null;
+    var x = p.x + 4, y = p.y + 4, w = p.w - 8, gap = 4;
+    G.text(ctx, 'SAVE STATES', x + 2, y + 2, C.orange); y += 14;
+    var line = slotArm ? (slotArm.act === 'save' ? 'TAP AGAIN TO SAVE OVER SLOT ' + slotArm.n + '.' : 'TAP AGAIN TO LOAD SLOT ' + slotArm.n + '. PLAY SINCE THEN IS LOST.')
+                       : optMsgT > tickN ? optMsg : '';
+    var maxc = Math.floor(w / 8), lines = [], cur = '';
+    line.split(' ').forEach(function (wd) { if (!wd) return; if (cur && (cur + ' ' + wd).length > maxc) { lines.push(cur); cur = wd; } else cur = cur ? cur + ' ' + wd : wd; });
+    if (cur) lines.push(cur);
+    var bh = ROW, backH = ROW, lineH = 2 + 10 * Math.ceil('TAP AGAIN TO LOAD SLOT 1. PLAY SINCE THEN IS LOST.'.length / Math.max(1, maxc - 3)), bottom = p.y + p.h - 4 - backH - 2 - lineH, ah = bottom - y;
+    var c = w / Math.max(1, ah) > 3 ? 4 : p.w / p.h < 0.8 ? 1 : 2, R = 4 / c;
+    var cw = Math.floor((w - gap * (c - 1)) / c), ch = Math.floor((ah - gap * (R - 1)) / R);
+    [0, 1, 2, 3].forEach(function (i) {             // a function per card: its buttons keep their own slot
+      var sl = slots[i] || { n: i + 1, time: 0 }, n = sl.n, cx = x + (i % c) * (cw + gap), cy = y + Math.floor(i / c) * (ch + gap), hot = slotArm && slotArm.n === n && slotArm.until > tickN;
+      ctx.fillStyle = '#060a28'; ctx.fillRect(cx, cy, cw, ch);
+      ctx.fillStyle = hot ? C.orange : C.navy;
+      ctx.fillRect(cx, cy, cw, 1); ctx.fillRect(cx, cy + ch - 1, cw, 1); ctx.fillRect(cx, cy, 1, ch); ctx.fillRect(cx + cw - 1, cy, 1, ch);
+      var place = cardBody(cx, cy, cw, ch, n, sl.time, sl.time ? slotThumb(sl) : null, bh, hot);
+      var bx0 = place.bx, bw = Math.floor((place.bw - 4) / 2), by = place.by;
+      ['save', 'load'].forEach(function (act, j) {
+        var on = armedOf(n, act), off = act === 'load' && !sl.time, bx = bx0 + j * (bw + 4);
+        ctx.fillStyle = on ? '#3a1800' : off ? '#05081e' : C.navy; ctx.fillRect(bx, by, bw, bh);
+        ctx.fillStyle = on ? C.orange : off ? '#141a40' : C.blue; ctx.fillRect(bx, by, bw, 1); ctx.fillRect(bx, by + bh - 1, bw, 1);
+        G.textC(ctx, on ? 'SURE?' : act.toUpperCase(), bx + bw / 2, by + Math.floor((bh - 7) / 2), on ? C.orange : off ? C.grey : C.white);
+        buttons.push({ x: bx, y: by, w: bw, h: bh, fn: function () {
+          if (off) return;
+          if ((act === 'load' || sl.time) && !armedOf(n, act)) { slotArm = { n: n, act: act, until: tickN + 45 }; optMsgT = 0; return; }     // 45 ticks of 66 ms
+          slotArm = null;
+          var ok = act === 'save' ? Native.saveSlot(n) : Native.loadSlot(n);
+          optMsg = ok ? (act === 'save' ? 'SAVED TO SLOT ' : 'LOADED SLOT ') + n : act === 'save' ? 'SAVE FAILED' : 'LOAD FAILED'; optMsgT = tickN + 45;
+          if (act === 'save') delete thumbCache[n + ':' + sl.time];
+        } });
+      });
+    });
+    lines.forEach(function (l, k) { G.textC(ctx, l, p.x + p.w / 2, bottom + 2 + k * 10, slotArm ? C.orange : optMsg.indexOf('FAILED') >= 0 ? C.red : C.green); });
+    var bw2 = Math.min(96, w), bx2 = Math.round(p.x + (p.w - bw2) / 2), by2 = p.y + p.h - 4 - backH;
+    ctx.fillStyle = C.navy; ctx.fillRect(bx2, by2, bw2, backH);
+    ctx.fillStyle = C.blue; ctx.fillRect(bx2, by2, bw2, 1); ctx.fillRect(bx2, by2 + backH - 1, bw2, 1);
+    G.textC(ctx, 'BACK', bx2 + bw2 / 2, by2 + Math.floor((backH - 7) / 2), C.white);
+    buttons.push({ x: bx2, y: by2, w: bw2, h: backH, fn: function () { slotArm = null; statesView = false; } });
+  }
+
   function drawTabs() {
     var y = layout.tabY, w = Math.floor(W / tabs.length);
     ctx.fillStyle = C.navy; ctx.fillRect(0, y, W, 1);
@@ -676,8 +830,8 @@
       var sel = t === tab, x = i * w;
       if (sel) { ctx.fillStyle = '#0c1450'; ctx.fillRect(x, y + 1, w, H - y - 1); ctx.fillStyle = C.orange; ctx.fillRect(x + 4, H - 2, w - 8, 1); }
       var name = TAB_NAMES[t]; if (name.length * 8 > w - 4) name = name.substr(0, Math.floor((w - 4) / 8));
-      G.textC(ctx, name, x + w / 2, y + 4, sel ? C.white : C.lgrey);
-      buttons.push({ x: x, y: y, w: w, h: H - y, fn: function () { tab = t; } });
+      G.textC(ctx, name, x + w / 2, y + Math.floor((H - y - 7) / 2), sel ? C.white : C.lgrey);
+      buttons.push({ x: x, y: y, w: w, h: H - y, fn: function () { tab = t; statesView = false; slotArm = null; } });
     });
   }
 

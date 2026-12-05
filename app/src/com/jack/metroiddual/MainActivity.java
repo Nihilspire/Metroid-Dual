@@ -3,6 +3,7 @@ package com.jack.metroiddual;
 import android.app.Activity;
 import android.app.Presentation;
 import android.content.Context;
+import android.hardware.input.InputManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
@@ -49,7 +50,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.zip.CRC32;
 
 public class MainActivity extends Activity {
-    static final String VERSION = "0.45";
+    static final String VERSION = "0.52";
     static final long METROID_PRG_CRC = 0x70080810L;   // Metroid (USA), CRC32 of everything after the iNES header
     static final int PICK_ROM = 1;
 
@@ -75,7 +76,9 @@ public class MainActivity extends Activity {
     boolean linkOverlay;
     volatile int keyBits, axisBits, specialBits;
     int rebindTarget = -1, swallowUp = -1;
-    boolean usingPad;
+    boolean usingPad, hasPad;       // hasPad: a controller is connected (handhelds count their own)
+    boolean swapOk;                 // menus: B confirms and A goes back
+    volatile boolean undoReady;     // UNDO LOAD: undo.st holds the play from before the last load
     final Binds binds = new Binds();
 
     // ------------------------------------------------------------------ lifecycle
@@ -95,6 +98,11 @@ public class MainActivity extends Activity {
         Native.init(getFilesDir().getAbsolutePath(), getFilesDir().getAbsolutePath());
         Native.setPalette(prefs.getString("palette", "default"));
         Native.setOverclock(prefs.getBoolean("overclock", true));
+        // RetroAchievements, softcore only, off until the player turns it on (0.50)
+        ra = new Ra(raCore, raStore, raUi, "MetroidDual/" + VERSION + " (Android " + android.os.Build.VERSION.RELEASE + ")");
+        ra.images(new File(getFilesDir(), "ra-badges"), Ra.IMAGE_BASE);   // RA's badges and the game's icon, kept
+        ra.start();
+        ui.post(raTick);
 
         root = new DualLayout(this);
         gamePane = new FrameLayout(this);
@@ -108,6 +116,7 @@ public class MainActivity extends Activity {
         pad = new TouchPadView(this);
         pad.gfx = gfx;
         pad.listener = new TouchPadView.Listener() { public void onMenu() { openMenu(); } };
+        pad.onSize = new Runnable() { public void run() { updatePadVisibility(); } };
         menu = web("file:///android_asset/menu/index.html", new Host(), "Host");
         link = web("file:///android_asset/link/index.html", new LinkBridge(), "Native");
         gamePane.addView(game, new FrameLayout.LayoutParams(-1, -1));
@@ -125,6 +134,7 @@ public class MainActivity extends Activity {
         border3d.host = this;
         border3d.setBackgroundColor(0);
         border3d.setVisibility(View.GONE);
+        r3d.onFilling = new Runnable() { public void run() { border3d.postInvalidate(); } };
         gamePane.addView(border3d, new FrameLayout.LayoutParams(-1, -1));
         gamePane.addView(pad, new FrameLayout.LayoutParams(-1, -1));
         gamePane.addView(menu, new FrameLayout.LayoutParams(-1, -1));
@@ -141,6 +151,14 @@ public class MainActivity extends Activity {
             public void onDisplayChanged(int id) { root.requestLayout(); }
         }, ui);
         updatePresentation();
+        // A controller connected (or built in, as on handhelds) hides the touch pad in AUTO; taking it away brings the pad back.
+        InputManager inputs = (InputManager) getSystemService(Context.INPUT_SERVICE);
+        inputs.registerInputDeviceListener(new InputManager.InputDeviceListener() {
+            public void onInputDeviceAdded(int id) { checkPads(); }
+            public void onInputDeviceRemoved(int id) { checkPads(); }
+            public void onInputDeviceChanged(int id) { checkPads(); }
+        }, ui);
+        checkPads();
 
         emu = new Emu();
         emu.start();
@@ -169,13 +187,16 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
         immersive();
         if (started && !menuOpen) emu.setPaused(false);
-        if (menuOpen && !started) evalMenu("window.musicStart&&musicStart()");
+        // the menu in front again: its scene wakes (0.50; the music is the launcher's only, menu.js music())
+        if (menuOpen) evalMenu("window.musicStart&&musicStart()");
     }
 
     @Override protected void onPause() {
         super.onPause();
+        resumed = false;
         emu.setPaused(true);
         evalMenu("window.musicStop&&musicStop()");
         if (started) emu.call(new Runnable() { public void run() { saveSlot("auto"); } }, 1500);
@@ -211,10 +232,14 @@ public class MainActivity extends Activity {
         emu.call(new Runnable() { public void run() {
             if (Native.load(romFile.getAbsolutePath()) != 0) return;
             emu.newSession();
+            undoReady = false;
             devUsed = codeEnergy || codeMissiles || codeInvincible;
             File auto = new File(stateDir, "auto.st");
             if (cont && auto.exists()) Native.stateLoad(auto.getAbsolutePath());
         } }, 4000);
+        // RetroAchievements (0.50): the set for this ROM (fresh: no state, so the counts start again; a state brings
+        // back its own as it loads, nesjni.c "<state>.ra")
+        ra.gameStart(romFile.getAbsolutePath(), romKey(), !(cont && new File(stateDir, "auto.st").exists()), "");
         started = true;
         closeMenu();
         evalLink("window.onSession&&onSession()");
@@ -234,12 +259,14 @@ public class MainActivity extends Activity {
         menu.setVisibility(View.GONE);
         evalMenu("window.musicStop&&musicStop()");
         game.requestFocus();
-        if (started) emu.setPaused(false);
+        if (started) { emu.setPaused(false); ra.resumed(); }
     }
 
     void quitToLauncher() {
         boolean was = started;
+        undoReady = false;
         started = false;          // stop frames and RAM reads first, then save and unload between frames
+        ra.gameOver();
         if (was) emu.call(new Runnable() { public void run() { saveSlot("auto"); Native.unload(); } }, 3000);
         synchronized (game.lock) { game.frame = null; }
         game.invalidate();
@@ -258,6 +285,14 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
         }
         return r == 0;
+    }
+
+    /** Runs on the emulation thread: loads a state, keeping the play it replaces for UNDO LOAD. */
+    boolean loadKeepingUndo(File f) {
+        boolean kept = saveSlot("undo");
+        boolean ok = Native.stateLoad(f.getAbsolutePath()) == 0;
+        if (ok && kept) undoReady = true;
+        return ok;
     }
 
     /** Slot screenshot as a data: URL for the menu and the Link screen ("" when there is none). */
@@ -284,6 +319,8 @@ public class MainActivity extends Activity {
         r3d.cave = prefs.getBoolean("cave3d", true);
         r3d.rom = gfx.rom;
         r3d.light = prefs.getBoolean("light3d", true);
+        r3d.wide = prefs.getBoolean("wide3d", true);
+        swapOk = prefs.getBoolean("swapOk", false);
         glView.setVisibility(view3d ? View.VISIBLE : View.GONE);
         game.setVisibility(view3d ? View.INVISIBLE : View.VISIBLE);
         border3d.setVisibility(view3d ? View.VISIBLE : View.GONE);
@@ -303,6 +340,20 @@ public class MainActivity extends Activity {
         String mode = prefs.getString("touch", "auto");
         boolean show = mode.equals("on") || (mode.equals("auto") && !usingPad);
         pad.setVisibility(show ? View.VISIBLE : View.GONE);
+        r3d.hudLeft = show ? pad.menuEdge() : 0;     // FILL SCREEN puts the status line in the corner: clear of the pad's menu button
+    }
+
+    /** Is a game controller connected? Built-in ones count: handhelds report theirs as a gamepad too. */
+    void checkPads() {
+        boolean any = false;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d == null || d.isVirtual()) continue;
+            int s = d.getSources();
+            boolean pad = (s & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD || (s & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+            if (pad && d.hasKeys(KeyEvent.KEYCODE_BUTTON_A)[0]) { any = true; break; }
+        }
+        if (any != hasPad) { hasPad = any; usingPad = any; updatePadVisibility(); }
     }
 
     static final int SLOTS = 4;
@@ -377,6 +428,9 @@ public class MainActivity extends Activity {
         return msg[0];
     }
 
+    /** A short message over the game (the 2D view, or the 3D view's border overlay). */
+    void gameOsd(String s) { (view3d ? border3d : game).showOsd(s); }
+
     void toggle3d() {
         boolean on = !prefs.getBoolean("dev3d", false);
         prefs.edit().putBoolean("dev3d", on).apply();
@@ -411,6 +465,7 @@ public class MainActivity extends Activity {
             s.put("back3d", prefs.getString("back3d", "near"));
             s.put("cave3d", prefs.getBoolean("cave3d", true));
             s.put("light3d", prefs.getBoolean("light3d", true));
+            s.put("wide3d", prefs.getBoolean("wide3d", true));
             return s.toString();
         } catch (Exception e) { return "{}"; }
     }
@@ -495,8 +550,8 @@ public class MainActivity extends Activity {
             if (!down) return true;
             String nav = null;
             if (btn == 0) nav = "up"; else if (btn == 1) nav = "down"; else if (btn == 2) nav = "left"; else if (btn == 3) nav = "right";
-            else if (btn == 5 || btn == 7 || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_DPAD_CENTER) nav = "ok";
-            else if (btn == 4 || btn == 10 || code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) nav = "back";
+            else if (btn == (swapOk ? 4 : 5) || btn == 7 || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_DPAD_CENTER) nav = "ok";
+            else if (btn == (swapOk ? 5 : 4) || btn == 10 || code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) nav = "back";
             if (nav != null) { evalMenu("window.pad&&pad('" + nav + "')"); return true; }
             return code == KeyEvent.KEYCODE_BACK || super.dispatchKeyEvent(e);
         }
@@ -627,6 +682,7 @@ public class MainActivity extends Activity {
                 o.put("mode", started ? "pause" : "launcher");
                 o.put("rom", romInfo());
                 o.put("auto", new File(stateDir, "auto.st").exists());
+                o.put("undo", started && undoReady && new File(stateDir, "undo.st").exists());
                 JSONObject s = new JSONObject();
                 s.put("aspect", prefs.getString("aspect", "4:3"));
                 s.put("bezels", prefs.getBoolean("bezels", true));
@@ -651,6 +707,8 @@ public class MainActivity extends Activity {
                 s.put("cave3d", prefs.getBoolean("cave3d", true));
                 s.put("light3d", prefs.getBoolean("light3d", true));
                 s.put("border3d", prefs.getBoolean("border3d", true));
+                s.put("wide3d", prefs.getBoolean("wide3d", true));
+                s.put("swapOk", prefs.getBoolean("swapOk", false));
                 s.put("devUnlock", prefs.getBoolean("devUnlock", false));
                 s.put("codeEnergy", prefs.getBoolean("codeEnergy", false));
                 s.put("codeMissiles", prefs.getBoolean("codeMissiles", false));
@@ -667,9 +725,16 @@ public class MainActivity extends Activity {
                     slots.put(sl);
                 }
                 o.put("slots", slots);
+                o.put("ra", raJson());                                   // 0.50
                 return o.toString();
             } catch (Exception e) { return "{}"; }
         }
+        // RetroAchievements (0.50): ON / OFF, the login box (the password never comes to the page), log out; the
+        // ACHIEVEMENTS page's list (Ra.achievementsJson), or "null"
+        @JavascriptInterface public void raOn(final boolean on) { ui.post(new Runnable() { public void run() { ra.setOn(on); } }); }
+        @JavascriptInterface public void raLogin() { ui.post(new Runnable() { public void run() { showRaLogin(); } }); }
+        @JavascriptInterface public void raLogout() { ui.post(new Runnable() { public void run() { ra.logout(); } }); }
+        @JavascriptInterface public String raList() { return ra == null ? "null" : ra.achievementsJson(); }
         @JavascriptInterface public String font() { return romB64(Nes.ROM_FONT, 0x400); }
         @JavascriptInterface public String rom(int off, int len) { return romB64(off, len); }
         @JavascriptInterface public void pickRom() { ui.post(new Runnable() { public void run() { MainActivity.this.pickRom(); } }); }
@@ -690,13 +755,24 @@ public class MainActivity extends Activity {
             final boolean[] ok = { false };
             if (!started) {
                 ui.post(new Runnable() { public void run() {
-                    startGame(false);
-                    emu.call(new Runnable() { public void run() { Native.stateLoad(f.getAbsolutePath()); } }, 3000);
+                    startGame(false);                    // the launcher: the game starts from that slot
+                    final boolean[] ok2 = { false };
+                    emu.call(new Runnable() { public void run() { ok2[0] = Native.stateLoad(f.getAbsolutePath()) == 0; } }, 3000);
+                    gameOsd(ok2[0] ? "LOADED SLOT " + slot : "LOAD FAILED");
                 } });
                 return true;
             }
+            emu.call(new Runnable() { public void run() { ok[0] = loadKeepingUndo(f); } }, 3000);
+            if (ok[0]) ui.post(new Runnable() { public void run() { closeMenu(); gameOsd("LOADED SLOT " + slot); } });
+            return ok[0];
+        }
+        /** Back to the play from before the last load (UNDO LOAD, once). */
+        @JavascriptInterface public boolean undoLoad() {
+            final File f = new File(stateDir, "undo.st");
+            if (!started || !undoReady || !f.exists()) return false;
+            final boolean[] ok = { false };
             emu.call(new Runnable() { public void run() { ok[0] = Native.stateLoad(f.getAbsolutePath()) == 0; } }, 3000);
-            if (ok[0]) ui.post(new Runnable() { public void run() { closeMenu(); } });
+            if (ok[0]) { undoReady = false; ui.post(new Runnable() { public void run() { closeMenu(); gameOsd("LOAD UNDONE"); } }); }
             return ok[0];
         }
         @JavascriptInterface public String thumb(int slot) { return slotThumb(slot); }
@@ -711,7 +787,7 @@ public class MainActivity extends Activity {
                 ed.apply();
                 if (k.equals("palette")) Native.setPalette(v);
                 if (k.equals("overclock")) Native.setOverclock(v.equals("true"));
-                if (k.equals("touch")) usingPad = false;
+                if (k.equals("touch")) usingPad = hasPad;
                 if (k.equals("useExternal")) updatePresentation();
                 applySettings();
                 setHud();
@@ -772,7 +848,11 @@ public class MainActivity extends Activity {
             final File f = new File(stateDir, "slot" + n + ".st");
             if (!started || !f.exists()) return false;
             final boolean[] ok = { false };
-            emu.call(new Runnable() { public void run() { ok[0] = Native.stateLoad(f.getAbsolutePath()) == 0; } }, 3000);
+            emu.call(new Runnable() { public void run() { ok[0] = loadKeepingUndo(f); } }, 3000);
+            if (ok[0]) ui.post(new Runnable() { public void run() {
+                gameOsd("LOADED SLOT " + n);
+                if (linkOverlay) { linkOverlay = false; root.requestLayout(); setHud(); }     // a load closes the Link sheet
+            } });
             return ok[0];
         }
         @JavascriptInterface public String settings3d() { return MainActivity.this.settings3d(); }
@@ -1069,4 +1149,146 @@ public class MainActivity extends Activity {
     }
 
     Rect hingeRect() { return root.hinge; }
+
+    // ------------------------------------------------------------------ RetroAchievements (0.50, softcore only)
+    // The user: "add softcore RA support following the playbook" (Dual Playbook 13; Wario Land 2 Dual 0.15's way):
+    // Ra.java drives native/ra.c (the login, the set at each game, the network, the messages); this gives it the native
+    // calls, the preferences and the messages, and the login box. The frames are runFrame's own (nesjni.c), and
+    // progress goes beside each state there ("<state>.ra").
+
+    Ra ra;
+    /** The Activity is in front (rc_client's pings and retries run from raTick while not in play). */
+    volatile boolean resumed;
+
+    /** The ROM in play: the Dual takes one ROM, so its file is enough (a new pick gets a new time), and a set isn't
+     *  fetched again for the same file. */
+    String romKey() { return romFile.length() + ":" + romFile.lastModified(); }
+
+    final Ra.Core raCore = new Ra.Core() {
+        public boolean init() { return Native.raInit(); }
+        public void login(byte[] u, byte[] s, boolean token) { Native.raLogin(u, s, token); }
+        public void logout() { Native.raLogout(); }
+        public void load(String rom) { Native.raLoad(rom); }
+        public void unload() { Native.raUnload(); }
+        public void reset() { Native.raReset(); }
+        public void idle() { Native.raIdle(); }
+        public String[] next(int ms) { return Native.raNext(ms); }
+        public void reply(int id, int status, byte[] body) { Native.raReply(id, status, body); }
+        public byte[] poll() { return Native.raPoll(); }
+        public byte[] user() { return Native.raUser(); }
+        public byte[] game() { return Native.raGame(); }
+        public byte[] list() { return Native.raList(); }
+        public String agentClause() { return Native.raUserAgent(); }
+    };
+
+    final Ra.Store raStore = new Ra.Store() {
+        public boolean flag(String k) { return prefs.getBoolean(k, false); }
+        public void flag(String k, boolean v) { prefs.edit().putBoolean(k, v).apply(); }
+        public String str(String k) { return prefs.getString(k, null); }
+        public void str(String k, String v) {
+            if (v == null) prefs.edit().remove(k).apply(); else prefs.edit().putString(k, v).apply();
+        }
+    };
+
+    final Ra.Ui raUi = new Ra.Ui() {
+        /** Cards over the game: only while a game runs (the menu says the rest). In 3D the overlay draws them. */
+        public void card(String head, String title, String desc, String image) { if (started) game.showCard(head, title, desc, image); }
+        public void say(String m) { evalMenu("window.say&&say(" + JSONObject.quote(Ra.plain(m).toUpperCase(java.util.Locale.ROOT)) + ")"); }
+        public void refresh() { evalMenu("window.refresh&&refresh()"); }
+    };
+
+    /** Five times a second, the events as messages; once a second rc_client's pings and retries while no frames run
+     *  (the menu, paused, the launcher, the app behind another). */
+    int raTicks;
+    final Runnable raTick = new Runnable() { public void run() {
+        ra.pump();
+        if (++raTicks % 5 == 0 && !(started && !menuOpen && resumed)) ra.idle();
+        ui.postDelayed(this, 200);
+    } };
+
+    android.app.AlertDialog raDialog;
+
+    /** SETTINGS > RETROACHIEVEMENTS > LOG IN: the player's RetroAchievements.org name and password, typed here (the
+     *  password field never reaches the menu page). The password goes to Ra.login once and the field is cleared. */
+    void showRaLogin() {
+        if (raDialog != null) return;
+        float dp = getResources().getDisplayMetrics().density;
+        int padPx = (int) (20 * dp);
+        android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setPadding(padPx, padPx / 2, padPx, 0);
+        android.widget.TextView note = new android.widget.TextView(this);
+        note.setText("Your RetroAchievements.org account. The password is sent once, to retroachievements.org, and "
+                + "not kept: the app keeps the login token it gets back. Softcore only.");
+        note.setPadding(0, 0, 0, padPx / 2);
+        final android.widget.EditText name = new android.widget.EditText(this);
+        name.setHint("User name");
+        name.setSingleLine(true);
+        name.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        if (android.os.Build.VERSION.SDK_INT >= 26) name.setAutofillHints(View.AUTOFILL_HINT_USERNAME);
+        name.setText(ra.savedName());
+        final android.widget.EditText pass = new android.widget.EditText(this);
+        pass.setHint("Password");
+        pass.setSingleLine(true);
+        pass.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        if (android.os.Build.VERSION.SDK_INT >= 26) pass.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
+        box.addView(note);
+        box.addView(name);
+        box.addView(pass);
+        final android.app.AlertDialog d = new android.app.AlertDialog.Builder(this,
+                android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("RetroAchievements")
+                .setView(box)
+                .setPositiveButton("Log in", null)
+                .setNegativeButton("Cancel", null)
+                .create();
+        d.setOnShowListener(new android.content.DialogInterface.OnShowListener() {
+            public void onShow(android.content.DialogInterface di) {
+                d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        String n = name.getText().toString().trim();
+                        android.text.Editable e = pass.getText();
+                        if (n.isEmpty() || e.length() == 0) return;
+                        char[] pw = new char[e.length()];
+                        e.getChars(0, e.length(), pw, 0);
+                        e.clear();
+                        ra.login(n, pw);   // wipes pw
+                        d.dismiss();
+                    }
+                });
+                (name.length() == 0 ? name : pass).requestFocus();
+            }
+        });
+        d.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+            public void onDismiss(android.content.DialogInterface di) {
+                pass.getText().clear();
+                raDialog = null;
+                immersive();
+                if (menuOpen) menu.requestFocus();
+            }
+        });
+        d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        raDialog = d;
+        d.show();
+    }
+
+    /** The menu's view of RetroAchievements (Host.info's "ra"), its text in the game's letters (Ra.plain). Any thread. */
+    JSONObject raJson() throws Exception {
+        JSONObject r = new JSONObject();
+        if (ra == null) return r;
+        r.put("on", ra.on());
+        String[] u = ra.userInfo();
+        r.put("user", u != null ? Ra.plain(u[0]) : "");
+        r.put("points", u != null ? u[1] : "");
+        r.put("saved", Ra.plain(ra.savedName()));
+        r.put("state", ra.user == Ra.USER_LOGGING_IN ? "busy" : ra.user == Ra.USER_FAILED ? "failed"
+                : ra.user == Ra.USER_IN ? "in" : "none");
+        r.put("err", Ra.plain(ra.userErr));
+        String[] g = ra.gameInfo();
+        if (g != null) { r.put("game", Ra.plain(g[0])); r.put("unlocked", g[1]); r.put("total", g[2]); }
+        r.put("loading", ra.game == Ra.GAME_LOADING);
+        r.put("noSet", ra.game == Ra.GAME_NO_SET);
+        r.put("gameErr", ra.game == Ra.GAME_FAILED ? Ra.plain(ra.gameErr) : "");
+        return r;
+    }
 }

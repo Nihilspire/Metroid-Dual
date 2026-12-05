@@ -29,7 +29,7 @@
 #include <signal.h>
 #include "quickjs.h"
 
-#define VERSION "0.3"
+#define VERSION "0.4"
 #define SLOTS 4
 
 /* ------------------------------------------------------------------ paths, log, files */

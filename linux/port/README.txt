@@ -1,4 +1,4 @@
-METROID DUAL 0.45 for ROCKNIX (Anbernic RG DS)
+METROID DUAL 0.49 for ROCKNIX (Anbernic RG DS)
 ================================================
 
 Install

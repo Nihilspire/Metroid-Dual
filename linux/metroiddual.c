@@ -26,7 +26,7 @@
 #include "quickjs.h"
 #include "nescore.h"
 
-#define VERSION "0.45"
+#define VERSION "0.49"
 #define SLOTS 4
 #define METROID_PRG_CRC 0x70080810u
 #define ROM_FONT 0x1B4D0
@@ -63,7 +63,7 @@ static const SetDef SETDEFS[] = {
   {"touch", 's', "off"}, {"padOpacity", 'i', "70"}, {"split", 's', "auto"}, {"swap", 'b', "false"}, {"gap", 'i', "0"},
   {"side", 'b', "false"}, {"useExternal", 'b', "true"}, {"skipLauncher", 'b', "false"}, {"audio", 'b', "true"},
   {"stats", 'b', "false"}, {"dev3d", 'b', "false"}, {"cam3d", 's', "tilt"}, {"depth3d", 'i', "16"}, {"back3d", 's', "near"},
-  {"cave3d", 'b', "true"}, {"light3d", 'b', "true"}, {"border3d", 'b', "true"}, {"codeEnergy", 'b', "false"},
+  {"cave3d", 'b', "true"}, {"light3d", 'b', "true"}, {"border3d", 'b', "true"}, {"wide3d", 'b', "true"}, {"codeEnergy", 'b', "false"},
   {"codeMissiles", 'b', "false"}, {"overclock", 'b', "true"}, {"devUnlock", 'b', "false"}, {"keyBinds", 's', ""},
 };
 #define NSET (int)(sizeof SETDEFS / sizeof SETDEFS[0])
@@ -477,8 +477,8 @@ static JSValue n_loadslot(JSContext *ctx, JSValueConst t, int argc, JSValueConst
   return JS_NewBool(ctx, ok);
 }
 static JSValue n_settings3d(JSContext *ctx, JSValueConst t, int c, JSValueConst *a) {
-  char b[256]; snprintf(b, sizeof b, "{\"dev3d\":%s,\"cam3d\":\"%s\",\"depth3d\":%d,\"border3d\":%s,\"back3d\":\"%s\",\"cave3d\":%s,\"light3d\":%s}",
-    sget("dev3d"), sget("cam3d"), atoi(sget("depth3d")), sget("border3d"), sget("back3d"), sget("cave3d"), sget("light3d"));
+  char b[256]; snprintf(b, sizeof b, "{\"dev3d\":%s,\"cam3d\":\"%s\",\"depth3d\":%d,\"border3d\":%s,\"back3d\":\"%s\",\"cave3d\":%s,\"light3d\":%s,\"wide3d\":%s}",
+    sget("dev3d"), sget("cam3d"), atoi(sget("depth3d")), sget("border3d"), sget("back3d"), sget("cave3d"), sget("light3d"), sget("wide3d"));
   return JS_NewString(ctx, b);
 }
 static JSValue n_set3d(JSContext *ctx, JSValueConst t, int argc, JSValueConst *argv) {
@@ -777,7 +777,7 @@ static void render_screen_gl(int i, int game_here) {
     if (menu_open) { gl_page(0); if (tex_page[0].id) blit(tex_page[0].id, 0, 0, W, H, W, H, 0); }
     else {
       if (want3d()) {
-        R3DOpts op = { sget("cam3d"), sget("back3d"), atoi(sget("depth3d")), sbool("cave3d"), sbool("light3d") };
+        R3DOpts op = { sget("cam3d"), sget("back3d"), atoi(sget("depth3d")), sbool("cave3d"), sbool("light3d"), sbool("wide3d") };
         if (op.depth < 4) op.depth = 4; if (op.depth > 48) op.depth = 48;
         r3d_draw(&op, W, H);
       } else if (last_frame_ok) {

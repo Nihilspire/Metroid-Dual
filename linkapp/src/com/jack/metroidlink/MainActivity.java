@@ -37,7 +37,7 @@ import java.util.zip.CRC32;
  * items and graphics; it stays on the device.
  */
 public class MainActivity extends Activity {
-    static final String VERSION = "0.3";
+    static final String VERSION = "0.5";
     static final long METROID_PRG_CRC = 0x70080810L;
     static final int PICK_ROM = 1, SLOTS = 4;
 

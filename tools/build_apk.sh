@@ -23,8 +23,12 @@ cp "$B/res.apk" "$B/unsigned.apk"
 (cd "$B" && aapt add unsigned.apk classes.dex >/dev/null && aapt add -0 so unsigned.apk lib/arm64-v8a/libmetroiddual.so >/dev/null)
 zipalign -f -p 16 "$B/unsigned.apk" "$B/aligned.apk"
 KS=$ROOT/tools/metroiddual.keystore
-[ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass metroiddual -keypass metroiddual -alias metroiddual \
+# The key and its password stay out of the source zip: the password is the one line of $KS.pass.
+# Without the key a new one is made with a random password (it can't update an APK signed with the old key).
+[ -f "$KS" ] || [ -f "$KS.pass" ] || { head -c 18 /dev/urandom | base64 | tr -d '/+=' > "$KS.pass"; chmod 600 "$KS.pass"; }
+[ -f "$KS.pass" ] || { echo "missing $KS.pass (the keystore's password, one line)"; exit 1; }
+[ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass "$(cat "$KS.pass")" -keypass "$(cat "$KS.pass")" -alias metroiddual \
   -keyalg RSA -keysize 2048 -validity 20000 -dname "CN=Metroid Dual, O=Jack" >/dev/null 2>&1
 OUT="$ROOT/out/Metroid Dual $VER.apk"
-apksigner sign --ks "$KS" --ks-pass pass:metroiddual --key-pass pass:metroiddual --ks-key-alias metroiddual --out "$OUT" "$B/aligned.apk"
+apksigner sign --ks "$KS" --ks-pass "file:$KS.pass" --ks-key-alias metroiddual --out "$OUT" "$B/aligned.apk"
 apksigner verify "$OUT" && ls -la "$OUT"

@@ -36,7 +36,7 @@ $(OUT)/qjs/%.o: $(QJS)/%.c
 	@mkdir -p $(dir $@)
 	@$(CC) $(QJS_CFLAGS) -c $< -o $@
 
-$(OUT)/metroiddual: metroiddual.c gl3d.c ../native/nescore.c ../native/nescore.h $(CORE_OBJS) $(QJS_OBJS) $(if $(filter arm64,$(ARCH)),$(OUT)/libSDL2-2.0.so)
+$(OUT)/metroiddual: metroiddual.c gl3d.c rooms3d.c ../native/nescore.c ../native/nescore.h $(CORE_OBJS) $(QJS_OBJS) $(if $(filter arm64,$(ARCH)),$(OUT)/libSDL2-2.0.so)
 	@$(CC) $(OPT) -std=gnu11 -Wall -Wno-unused-parameter -Wno-misleading-indentation -I../native -I$(QJS) -I$(FCEUMM)/src/drivers/libretro -I$(FCEUMM)/src/drivers/libretro/libretro-common/include $(SDL_CFLAGS) \
 	  metroiddual.c ../native/nescore.c $(CORE_OBJS) $(QJS_OBJS) $(SDL_LIBS) $(LDSTRIP) -lpthread -lm -o $@
 

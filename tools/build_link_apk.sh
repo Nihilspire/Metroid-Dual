@@ -17,6 +17,7 @@ cp "$B/res.apk" "$B/unsigned.apk"
 (cd "$B" && aapt add unsigned.apk classes.dex >/dev/null)
 zipalign -f -p 4 "$B/unsigned.apk" "$B/aligned.apk"
 KS=$ROOT/tools/metroiddual.keystore
+[ -f "$KS.pass" ] || { echo "missing $KS.pass (the keystore's password, one line)"; exit 1; }
 OUT="$ROOT/out/Metroid Link $VER.apk"
-apksigner sign --ks "$KS" --ks-pass pass:metroiddual --key-pass pass:metroiddual --ks-key-alias metroiddual --out "$OUT" "$B/aligned.apk"
+apksigner sign --ks "$KS" --ks-pass "file:$KS.pass" --ks-key-alias metroiddual --out "$OUT" "$B/aligned.apk"
 apksigner verify "$OUT" && ls -la "$OUT"

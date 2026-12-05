@@ -1,0 +1,27 @@
+{"Success":true,"GameId":1487,"Title":"MOCK SET (not RA's)","ConsoleId":7,"ImageIconUrl":"http://mock.invalid/Images/90000.png",
+"RichPresenceGameId":1487,"RichPresencePatch":"","Sets":[{"AchievementSetId":1,"GameId":1487,"Title":null,"Type":"core",
+"ImageIconUrl":"http://mock.invalid/Images/90000.png","Achievements":[
+{"ID":900001,"Title":"TEST WALK","Description":"20 frames with Samus's X changing (walking)","Flags":3,"Points":5,
+ "MemAddr":"0xH030e!=d0xH030e.20.","Author":"mock","BadgeName":"90001","Created":1,"Modified":1,"Rarity":3.25,
+ "BadgeURL":"http://elsewhere.invalid/Badge/90001.png"},
+{"ID":900002,"Title":"TEST NORFAIR","Description":"In Norfair (area $1 at $0074, read through its mirror $0874)","Flags":3,"Points":5,
+ "MemAddr":"0xH001e=3_0xL0874=1","Author":"mock","BadgeName":"90002","Created":1,"Modified":1,
+ "Rarity":41.5,"Type":"missable"},
+{"ID":900003,"Title":"TEST MISSILES","Description":"200 missiles or more [$6879]","Flags":3,"Points":5,
+ "MemAddr":"0xH6879>=200","Author":"mock","BadgeName":"../x","Created":1,"Modified":1},
+{"ID":900004,"Title":"TEST 600 FRAMES","Description":"600 frames in the game","Flags":3,"Points":5,
+ "MemAddr":"M:0xH001e=3.600.","Author":"mock","BadgeName":"90004","Created":1,"Modified":1,"Type":"progression"},
+{"ID":900005,"Title":"TEST WORK RAM","Description":"the cartridge's work RAM, last byte ($7FFF) is 0x5A","Flags":3,"Points":5,
+ "MemAddr":"0xH7fff=90","Author":"mock","BadgeName":"90005","Created":1,"Modified":1},
+{"ID":900006,"Title":"TEST CARTRIDGE ROM","Description":"reads $8000, the cartridge's ROM, where RetroArch's map has nothing","Flags":3,"Points":5,
+ "MemAddr":"0xH8000=1","Author":"mock","BadgeName":"90006","Created":1,"Modified":1},
+{"ID":101000001,"Title":"Warning: Unknown Emulator","Description":"Hardcore unlocks cannot be earned using this emulator.",
+ "Flags":3,"Points":0,"MemAddr":"1=1.300.","Author":"","BadgeName":"00000","Created":1,"Modified":1,"Rarity":0},
+{"ID":101000002,"Title":"Warning: Outdated Emulator (please update)","Description":"made up: the title alone marks it",
+ "Flags":3,"Points":0,"MemAddr":"1=1.360.","Author":"","BadgeName":"00000","Created":1,"Modified":1,"Rarity":0}
+],"Leaderboards":[]},
+{"AchievementSetId":2,"GameId":99400,"Title":"MOCK BONUS SUBSET","Type":"bonus",
+"ImageIconUrl":"http://mock.invalid/Images/90100.png","Achievements":[
+{"ID":900101,"Title":"TEST BONUS","Description":"30 frames in the game","Flags":3,"Points":1,
+ "MemAddr":"0xH001e=3.30.","Author":"mock","BadgeName":"90101","Created":1,"Modified":1}
+],"Leaderboards":[]}]}

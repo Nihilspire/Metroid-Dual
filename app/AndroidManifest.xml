@@ -2,8 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.jack.metroiddual"
     android:versionCode="1"
-    android:versionName="0.45">
+    android:versionName="0.52">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="33" />
+    <!-- RetroAchievements (0.50, softcore, off by default): retroachievements.org only. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:glEsVersion="0x00020000" android:required="false" />

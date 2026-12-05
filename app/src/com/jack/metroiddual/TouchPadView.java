@@ -14,6 +14,7 @@ final class TouchPadView extends View {
     int opacity = 70;
     RomGfx gfx;
     Listener listener;
+    Runnable onSize;     // the menu button moved (MainActivity keeps the 3D status line clear of it)
 
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private float dcx, dcy, dr, bR, aX, aY, bX, bY, selX, stX, ssY, ssW, ssH, mX, mY, mR;
@@ -32,7 +33,11 @@ final class TouchPadView extends View {
         ssW = 15 * u; ssH = 5 * u; ssY = h - ssH - 4 * u;
         selX = w / 2f - ssW - 3 * u; stX = w / 2f + 3 * u;
         mR = 5 * u; mX = mR + 4 * u; mY = mR + 4 * u;
+        if (onSize != null) post(onSize);
     }
+
+    /** Right edge of the menu button, px. */
+    float menuEdge() { return mX + mR; }
 
     @Override protected void onDraw(Canvas c) {
         int a = opacity * 255 / 100;

@@ -125,6 +125,9 @@ void nes_poke(unsigned a, unsigned v) {
   if (a < 0x2000) RAM[a & 0x7FF] = v;
   else if (a >= 0x6000 && a < 0x8000 && Page[a >> 11]) Page[a >> 11][a] = v;
 }
+/* RetroAchievements (0.50): the four PPU registers RetroArch's FCEUmm map gives ($2000-$2003, its PPU[] array) */
+extern uint8_t PPU[4];
+int nes_ppu_reg(unsigned i) { return PPU[i & 3]; }
 int nes_ppu_peek(unsigned a) {
   a &= 0x3FFF;
   if (a < 0x2000) return VPage[a >> 10] ? VPage[a >> 10][a] : 0;
