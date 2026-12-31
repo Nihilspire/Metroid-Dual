@@ -1,5 +1,5 @@
 """The launcher's scene (app/assets/menu/scene.js) on its own: python3 tests/scenetest.py [out dir for review PNGs]
-Draws MScene at the menu's shapes (16:9, 4:3, 20:9 with the menu column on the left; a phone in portrait with the menu below;
+Draws MScene at the menu's shapes (16:9, 4:3, 20:9, right of the menu's centred column; a phone in portrait with the menu below;
 and full-width for the other pages) and checks the NES limits and the motion:
  - every pixel is a colour of the NES master palette (NesGfx.PAL), and one of the scene's declared palettes;
  - the still layer: black plus at most 4 background palettes of 3 (13 colours at most), only BG colours;
@@ -19,11 +19,11 @@ def check(name, ok, got=''):
     if not ok: failed.append(name)
 
 def wide_box(W, H):
-    col = max(184, round(W * 0.4)); return {'x': col, 'y': 4, 'w': W - col - 4, 'h': H - 20}
+    x = round(W / 2 + 74); return {'x': x, 'y': 4, 'w': W - x - 4, 'h': H - 20}                  # right of the buttons (menu.js sceneBox, 0.58)
 def tall_box(W, H):
-    below = 80; card = H - 130; return {'x': 4, 'y': below, 'w': W - 8, 'h': max(40, card - below)}
+    return {'x': 4, 'y': 64, 'w': W - 8, 'h': max(40, H - 196 - 64)}
 CASES = [('16x9', 427, 240, wide_box(427, 240)), ('4x3', 320, 240, wide_box(320, 240)), ('20x9', 533, 240, wide_box(533, 240)),
-         ('portrait', 256, 455, tall_box(256, 455)), ('16x9 full', 427, 240, {'x': 0, 'y': 0, 'w': 427, 'h': 240}),
+         ('portrait', 256, 455, tall_box(256, 455)), ('near square', 274, 240, wide_box(274, 240)), ('half a Duo', 256, 276, wide_box(256, 276)), ('16x9 full', 427, 240, {'x': 0, 'y': 0, 'w': 427, 'h': 240}),
          ('portrait full', 256, 455, {'x': 0, 'y': 0, 'w': 256, 'h': 455})]
 
 RUN = r"""(c) => {
@@ -56,18 +56,17 @@ RUN = r"""(c) => {
            BG: MScene.BG, SP: MScene.SP, K: MScene.BLACK, PAL: NesGfx.PAL, png: big.toDataURL('image/png') };
 }"""
 
-MOCK = r"""(c) => {      // the launcher's left column over the scene, as menu.js will lay it out (system letters stand in for the ROM font)
+MOCK = r"""(c) => {      // the launcher's column over the scene, as menu.js will lay it out (system letters stand in for the ROM font)
   var W = c.W, H = c.H, box = c.box, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   var ctx = cv.getContext('2d'); ctx.imageSmoothingEnabled = false;
   MScene.draw(ctx, W, H, 40, box);
-  var col = box.x, cx = Math.round(col / 2), css = NesGfx.css;
-  NesGfx.textC(ctx, 'METROID', cx, 18, css(0x27), 3); NesGfx.textC(ctx, 'DUAL', cx, 46, css(0x21), 2);
-  NesGfx.textC(ctx, 'METROID (USA) - OK', cx, 70, css(0x2A));
-  var rows = ['CONTINUE', 'NEW GAME', 'LOAD STATE', 'SETTINGS', 'EXIT'], y = H - 26 - rows.length * 16 - 8;
-  ctx.fillStyle = 'rgba(0,0,8,0.78)'; ctx.fillRect(cx - 70, y - 6, 140, rows.length * 16 + 10);
+  var cx = Math.round(W / 2), css = NesGfx.css;
+  NesGfx.textC(ctx, 'METROID', cx, 9, css(0x27), 3); NesGfx.textC(ctx, 'DUAL', cx, 37, css(0x21), 2);
+  NesGfx.textC(ctx, 'METROID (USA) - OK', cx, H - 48, css(0x2A));
+  var rows = ['CONTINUE', 'START GAME', 'SAVE STATES', 'CHANGE ROM', 'SETTINGS', 'EXIT'], y = H - 52 - 6 * 18;
   rows.forEach(function (r, i) {
-    if (!i) { ctx.fillStyle = '#0c1450'; ctx.fillRect(cx - r.length * 4 - 16, y + i * 16 - 2, r.length * 8 + 32, 13); NesGfx.text(ctx, '>', cx - r.length * 4 - 12, y + i * 16 + 2, css(0x27)); }
-    NesGfx.textC(ctx, r, cx, y + i * 16 + 2, i ? css(0x10) : css(0x30));
+    ctx.fillStyle = i ? 'rgba(6,10,40,0.86)' : '#0c1450'; ctx.fillRect(cx - 68, y + i * 18, 136, 16);
+    NesGfx.textC(ctx, r, cx, y + i * 18 + 4, i ? css(0x10) : css(0x30));
   });
   NesGfx.text(ctx, 'V0.50', 4, H - 10, css(0x10));
   var big = document.createElement('canvas'), S = c.scale; big.width = W * S; big.height = H * S;

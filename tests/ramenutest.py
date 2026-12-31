@@ -1,6 +1,6 @@
 """RetroAchievements in the menus, and the launcher's scene (0.50), in headless Chromium with a mock Host. After Wario Land 2
 Dual's tests/ramenutest.py.
- - The pause menu's ACHIEVEMENTS row (only with a set), SETTINGS' RETROACHIEVEMENTS row (before SYSTEM, its ON/OFF not
+ - The pause menu's ACHIEVEMENTS row (only with a set), SETTINGS' RETROACHIEVEMENTS row (after CONTROLLER BUTTONS, its ON/OFF not
    stepped by left/right), the RETROACHIEVEMENTS page in each state MainActivity.raJson gives (off, not logged in, logging
    in, failed, token expired, logged in with a set, fetching, no set, could not load): its words, in the font's letters
    and inside the screen, its rows, and what OK asks the app for.
@@ -8,13 +8,14 @@ Dual's tests/ramenutest.py.
    with made-up pictures served at /ra-test/ (the page only takes file:/// ones, or those over HTTP): its groups in
    rc_client's order, every word in the font, the pictures placed, down to BACK and back to the pause menu.
  - The launcher: the scene drawn (MScene) and at 20 frames a second, asleep while the menu is hidden (musicStop) and
-   awake again (musicStart, show); on wide screens the title, ROM line, list and footer in the left column, clear of the
-   scene's box; every word inside the screen.
+   awake again (musicStart, show); its buttons in one centred column, clear of the planet beside them on wide screens and
+   under it on tall ones (0.58); every word inside the screen.
 Several screen sizes. No ROM font (the page's stand-in letters), so the pictures it writes hold nothing of the game's:
 $MD_WORK/menu/ra. Reads the words the pages draw (NesGfx.text), not pixels. Exit code 1 on a failure.
 Run: wsl -u nihilspire -- python3 ~/md-build/metroid-dual/tests/ramenutest.py"""
 import http.server, json, os, struct, sys, threading, zlib
 from playwright.sync_api import sync_playwright
+SEEN = "try { localStorage.setItem('md.tour', '1'); localStorage.setItem('md.menuTour', '1'); } catch (e) {}"   # 0.56: both app tours seen (Dual Playbook 14)
 
 WORK = os.environ.get('MD_WORK', os.path.expanduser('~/md-work'))
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -142,9 +143,9 @@ with sync_playwright() as p:
         for st, ra in RA_STATES.items():
             pg = b.new_page(viewport={'width': vw, 'height': vh}); errs = []
             pg.on('pageerror', lambda e: errs.append(str(e)))
-            pg.add_init_script(init('pause', ra))
+            pg.add_init_script(SEEN); pg.add_init_script(init('pause', ra))
             pg.goto(URL); pg.wait_for_timeout(400); pg.evaluate(HOOK)
-            W, H = canvas(pg); n = max(8, min(W - 16, 232) // 8)
+            W, H = canvas(pg); n = (min(W, 440) - 10) // 8
             rows = pg.evaluate('_achState().rows0')
             if st == 'set':
                 check(rows[:3] == ['RESUME', 'SAVE STATES', 'ACHIEVEMENTS'], f'{sz}: pause menu, ACHIEVEMENTS under SAVE STATES ({rows[:4]})')
@@ -152,13 +153,13 @@ with sync_playwright() as p:
                 check('ACHIEVEMENTS' not in rows, f'{sz} {st}: no ACHIEVEMENTS row without a set')
             to_row(pg, 'SETTINGS')
             rows = pg.evaluate('_achState().rows0')
-            check('RETROACHIEVEMENTS' in rows and rows.index('RETROACHIEVEMENTS') == rows.index('SYSTEM') - 1,
-                  f'{sz} {st}: SETTINGS has RETROACHIEVEMENTS before SYSTEM')
+            check('RETROACHIEVEMENTS' in rows and rows.index('RETROACHIEVEMENTS') == rows.index('CONTROLLER BUTTONS') + 1,
+                  f'{sz} {st}: SETTINGS has RETROACHIEVEMENTS after CONTROLLER BUTTONS')
             if st == 'off':
                 for _ in range(rows.index('RETROACHIEVEMENTS')): pg.evaluate("pad('down')")
                 pg.evaluate("pad('right')"); pg.evaluate("pad('left')")
                 t = drawn(pg)
-                check(pg.evaluate('_achState().page') == 'settings' and pg.evaluate('__calls') == [] and not any(x[0].startswith('< ') for x in t),
+                check(pg.evaluate('_achState().page') == 'settings' and pg.evaluate('__calls') == [] and not any(x[0] == '<' for x in t) and any(x[0] == 'RETROACHIEVEMENTS: OFF' for x in t),
                       f'{sz}: its ON/OFF is a way in, not stepped by left/right ({pg.evaluate("__calls")})')
                 check(any('SOFTCORE ACHIEVEMENTS' in x[0] for x in t), f'{sz}: its help line')
                 if sz == '900x600': pg.screenshot(path=f'{OUT}/{sz}_settings.png')
@@ -201,7 +202,7 @@ with sync_playwright() as p:
         # ACHIEVEMENTS from the pause menu: the list, its groups, the pictures, scrolled to the end and BACK
         pg = b.new_page(viewport={'width': vw, 'height': vh}); errs = []
         pg.on('pageerror', lambda e: errs.append(str(e)))
-        pg.add_init_script(init('pause', RA_STATES['set']))
+        pg.add_init_script(SEEN); pg.add_init_script(init('pause', RA_STATES['set']))
         pg.goto(URL); pg.wait_for_timeout(400); pg.evaluate(HOOK)
         W, H = canvas(pg)
         to_row(pg, 'ACHIEVEMENTS'); pg.wait_for_timeout(600)
@@ -237,7 +238,7 @@ with sync_playwright() as p:
         # the launcher: the scene, its rate, asleep while hidden; the column on wide screens
         pg = b.new_page(viewport={'width': vw, 'height': vh}); errs = []
         pg.on('pageerror', lambda e: errs.append(str(e)))
-        pg.add_init_script(init('launcher', RA_STATES['off']))
+        pg.add_init_script(SEEN); pg.add_init_script(init('launcher', RA_STATES['off']))
         pg.goto(URL); pg.wait_for_timeout(400); pg.evaluate(HOOK)
         W, H = canvas(pg)
         pg.evaluate('window.__scene = 0'); pg.wait_for_timeout(1000); fps = pg.evaluate('window.__scene')
@@ -251,16 +252,16 @@ with sync_playwright() as p:
         words = [x[0] for x in t]
         check('METROID' in words and 'DUAL' in words and 'CONTINUE' in words and 'METROID (USA) - OK' in words, f'{sz}: the launcher\'s words')
         check(not inside(t, W, H), f'{sz}: the launcher inside the {W}x{H} screen {inside(t, W, H)[:3]}')
-        col = max(184, round(W * 0.4)) if W >= H * 1.3 else W
-        if col < W:
-            past = [x for x in t if x[1] + len(x[0]) * 8 * x[3] > col + 0.5]
-            check(not past, f'{sz}: wide, every word in the left column ({col} of {W}) {past[:3]}')
+        m = pg.evaluate('_menuRows()'); bs = m['buttons']; pl = pg.evaluate('MScene._plan()'); R = pl['R']
+        check(len(bs) == 6 and len({x[3] for x in bs}) == 1 and all(abs(x[1] + x[3] / 2 - W / 2) <= 1 for x in bs), f'{sz}: six buttons, one width, one centred column {bs[:2]}')
+        if W >= H * 1.2 or H < 340:
+            check(max(x[1] + x[3] for x in bs) <= pl['pcx'] - R, f'{sz}: wide, the planet whole beside the buttons ({max(x[1] + x[3] for x in bs)} to {pl["pcx"] - R})')
         else:
-            ys = {x[0]: x[2] for x in t}
-            check(ys.get('CONTINUE', 0) >= H - 130 - 16 and ys.get('METROID (USA) - OK', H) < 80, f'{sz}: narrow, the scene between the ROM line and the list ({ys.get("METROID (USA) - OK")}, {ys.get("CONTINUE")})')
-        pg.evaluate("pad('down')"); pg.evaluate("pad('down')"); pg.evaluate("pad('down')"); pg.evaluate("pad('ok')")   # SETTINGS
+            check(min(x[2] for x in bs) >= pl['pcy'] + R, f'{sz}: tall, the planet whole above the buttons ({pl["pcy"] + R} to {min(x[2] for x in bs)})')
+        for _ in range(4): pg.evaluate("pad('down')")
+        pg.evaluate("pad('ok')")                         # SETTINGS
         t = drawn(pg)
-        check('SETTINGS' in [x[0] for x in t] and 'RETROACHIEVEMENTS' in [x[0] for x in t] and not inside(t, W, H), f'{sz}: SETTINGS from the launcher, over the dimmed scene')
+        check('SETTINGS' in [x[0] for x in t] and 'RETROACHIEVEMENTS: OFF' in [x[0] for x in t] and not inside(t, W, H), f'{sz}: SETTINGS from the launcher, over the dimmed scene')
         pg.evaluate("window.show('launcher')"); pg.wait_for_timeout(700)
         pg.screenshot(path=f'{OUT}/{sz}_launcher.png')
         check(not errs, f'{sz} launcher: no page errors {errs}')

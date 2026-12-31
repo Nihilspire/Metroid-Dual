@@ -17,6 +17,10 @@ import java.util.List;
  *  - Split forced in settings ("lr"/"tb"): halves of the window.
  *  - Second display (handheld with two screens, external monitor): Link goes to a Presentation; game fills this window.
  *  - Single screen: game fills the window (16:9 borders around it); optional Link side panel or full overlay.
+ *  - SINGLE SCREEN (0.56): the game fills the window, and an arrow on its right edge slides Link in over it
+ *    (MainActivity.setPanel). From 0.58 that's what SCREEN LAYOUT: AUTO, the default, comes to wherever none of the two-screen
+ *    layouts above applies (LayoutPick); picked by hand it goes ahead of them, and a spanned Duo is treated as one screen.
+ *  - LINK PANEL: OFF (0.58): the game alone; on a spanned Duo it stays on its own screen, clear of the hinge.
  */
 final class DualLayout extends ViewGroup {
     final MainActivity act;
@@ -32,12 +36,14 @@ final class DualLayout extends ViewGroup {
     // centred on the hinge and the Link page running off the bottom on a spanned Surface Duo.)
     private Rect gRect = new Rect(), kRect;
     private int linkMode;          // 0 hidden, 1 in its own pane, 2 overlay over everything
+    int panelW;                    // SINGLE SCREEN: the panel's width; 0 in the other layouts
 
     @Override protected void onMeasure(int ws, int hs) {
         int w = MeasureSpec.getSize(ws), h = MeasureSpec.getSize(hs);
         setMeasuredDimension(w, h);
         compute(w, h);
         measurePane(act.gamePane, gRect.width(), gRect.height());
+        measurePane(act.panelArrow, PanelGeom.arrowW(w, h), PanelGeom.arrowH(w, h));
         if (linkMode == 1) measurePane(act.linkPane, kRect.width(), kRect.height());
         else if (linkMode == 2) measurePane(act.linkPane, w, h);
         else measurePane(act.linkPane, 0, 0);
@@ -55,10 +61,16 @@ final class DualLayout extends ViewGroup {
         if (linkMode == 1) { if (link.getVisibility() != VISIBLE) link.setVisibility(VISIBLE); link.layout(kRect.left, kRect.top, kRect.right, kRect.bottom); }
         else if (linkMode == 2) { if (link.getVisibility() != VISIBLE) link.setVisibility(VISIBLE); link.layout(0, 0, W, H); }
         else { if (link.getVisibility() != GONE) link.setVisibility(GONE); link.layout(0, 0, 0, 0); }
+        int aw = PanelGeom.arrowW(W, H), ah = PanelGeom.arrowH(W, H);
+        act.panelArrow.layout(W - aw, (H - ah) / 2, W, (H - ah) / 2 + ah);
         act.setHud();
+        act.syncPanel();
     }
 
     private void compute(int W, int H) {
+        panelW = 0;
+        String pick = act.prefs.getString("layout", LayoutPick.AUTO);
+        boolean linkOn = act.linkOn();
         String mode = act.prefs.getString("split", "auto");
         boolean swap = act.prefs.getBoolean("swap", false);
         hinge = null; split = 0; side = false;
@@ -97,11 +109,31 @@ final class DualLayout extends ViewGroup {
             } else how = "single";
         } else how = "single";
         if (k != null && swap) { Rect tmp = g; g = k; k = tmp; }
+        // 0.58: SINGLE SCREEN, or AUTO on one screen, is the slide-in panel; LINK PANEL: OFF leaves the game alone
+        int where = LayoutPick.where(pick, linkOn, k != null, act.presentation != null);
+        if (where == LayoutPick.PANEL) { panel(W, H); return; }
+        act.layoutIs(false);
+        if (where == LayoutPick.ALONE) {
+            gRect = hinge != null ? g : new Rect(0, 0, W, H); kRect = null;
+            split = 0; side = false; linkMode = 0; how = "alone";
+            return;
+        }
         gRect = g; kRect = k;
         if (act.presentation != null && split == 0 && !side) linkMode = 0;
         else if (k != null) linkMode = 1;
         else if (act.linkOverlay) linkMode = 2;
         else linkMode = 0;
+    }
+
+    /** The slide-in panel: the game fills the window, Link waits past its right edge. */
+    private void panel(int W, int H) {
+        split = 0; side = false;
+        panelW = PanelGeom.width(W, H);
+        gRect = new Rect(0, 0, W, H);
+        kRect = new Rect(W - panelW, 0, W, H);
+        linkMode = 1;
+        how = "panel";
+        act.layoutIs(true);
     }
 
     /** Surface Duo: com.microsoft.device.display.DisplayMask, through reflection (absent elsewhere). */
@@ -167,6 +199,7 @@ final class DualLayout extends ViewGroup {
             o.put("model", android.os.Build.MODEL);
             o.put("split", split);
             o.put("external", act.presentation != null);
+            o.put("two", hinge != null || act.secondDisplay);        // 0.58: two screens found, whatever SCREEN LAYOUT does with them
             o.put("rotation", rotationName());
         } catch (Exception ignored) {}
         return o;

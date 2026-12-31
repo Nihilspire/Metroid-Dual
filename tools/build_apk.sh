@@ -9,7 +9,7 @@ VER=$(grep -o 'VERSION = "[^"]*"' "$ROOT/app/src/com/jack/metroiddual/MainActivi
 B=$ROOT/out/apk; rm -rf "$B"; mkdir -p "$B/gen" "$B/classes" "$B/lib/arm64-v8a"
 sed -i "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VER\"/" "$ROOT/app/AndroidManifest.xml"
 # native
-if [ ! -f "$ROOT/out/android/libmetroiddual.so" ] || [ -n "$REBUILD_NATIVE" ] || [ "$ROOT/native/nesjni.c" -nt "$ROOT/out/android/libmetroiddual.so" ] || [ "$ROOT/native/nescore.c" -nt "$ROOT/out/android/libmetroiddual.so" ]; then
+if [ ! -f "$ROOT/out/android/libmetroiddual.so" ] || [ -n "$REBUILD_NATIVE" ] || [ "$ROOT/native/nesjni.c" -nt "$ROOT/out/android/libmetroiddual.so" ] || [ "$ROOT/native/nescore.c" -nt "$ROOT/out/android/libmetroiddual.so" ] || [ "$ROOT/native/crashlog.c" -nt "$ROOT/out/android/libmetroiddual.so" ] || [ "$ROOT/native/rewind.c" -nt "$ROOT/out/android/libmetroiddual.so" ]; then
   make -C "$ROOT/native" TARGET=android FCEUMM="$FCEUMM" -j4 android
 fi
 cp "$ROOT/out/android/libmetroiddual.so" "$B/lib/arm64-v8a/"

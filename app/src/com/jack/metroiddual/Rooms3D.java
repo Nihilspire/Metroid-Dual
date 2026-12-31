@@ -159,23 +159,31 @@ final class Rooms3D {
             int wx = ((ox & ~7) + k * 8) % 512, wy = ((oy & ~7) + r * 8) % 480;
             win[r * 32 + k] = f[Renderer3D.NT + ((wx >= 256 ? 1 : 0) + (wy >= 240 ? 2 : 0)) * 0x400 + ((wy % 240) >> 3) * 32 + ((wx & 255) >> 3)];
         }
+        int fh = -1;
         if (fa == a) {                           // followed by the scroll (the four-screen plane turns over at some doors)
             int X = wX + Renderer3D.fmod(ox - wOx + 256, 512) - 256, Y = wY + Renderer3D.fmod(oy - wOy + 240, 480) - 240;
             for (int k = 0; k < 5 && bx == -99; k++) {
                 int x = Renderer3D.fdiv(X + AX[k], 256), y = Renderer3D.fdiv(Y + AY[k], 240);
-                if (Math.abs(x - mx) <= 1 && Math.abs(y - my) <= 1 && fit(a, x, y, ox, oy) >= FIT) { bx = x; by = y; }
+                if (Math.abs(x - mx) <= 1 && Math.abs(y - my) <= 1) { int h = fit(a, x, y, ox, oy); if (h >= FIT) { bx = x; by = y; fh = h; } }
             }
         }
-        if (bx == -99) {                         // found afresh: a new game, a loaded state, an elevator into another area
-            int best = FIT - 1;
-            for (int k = 0; k < 9; k++) { int h = fit(a, mx + SX[k], my + SY[k], ox, oy); if (h > best) { best = h; bx = mx + SX[k]; by = my + SY[k]; } }
-        }
+        // Around the map position too, every frame (0.53): after a new game or a loaded state in the same area the old place can
+        // still fit 80% of a similar room next door (Brinstar's start fitted cell 4,14 for a second). The followed place stays on a tie.
+        int best = Math.max(FIT - 1, fh);
+        for (int k = 0; k < 9; k++) { int h = fit(a, mx + SX[k], my + SY[k], ox, oy); if (h > best) { best = h; bx = mx + SX[k]; by = my + SY[k]; } }
         if (bx == -99) { fa = -1; return false; }
         int sx = ox & 255, sy = oy % 240;
         placeA = a; placeX = bx; placeY = by; inx = sx > 0 ? 1 : 0; iny = sy > 0 ? 1 : 0;
         if (sy > 0) vert = true; else if (sx > 0) vert = false;
         fa = a; wX = bx * 256 + sx; wY = by * 240 + sy; wOx = ox; wOy = oy;
         return true;
+    }
+    /** How many of name table tbl's 960 tiles the room in cell placeX+dx, placeY+dy explains; -1: no room there. For the enemies
+     *  past the screen (0.54): which side the other name table is on, when nothing else tells. */
+    int fitTable(byte[] f, int tbl, int dx, int dy) {
+        Room R = cell(placeA, placeX + dx, placeY + dy); if (R == null) return -1;
+        int hit = 0; for (int k = 0; k < 960; k++) if (R.t[k] == f[Renderer3D.NT + tbl * 0x400 + k]) hit++;
+        return hit;
     }
     private static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
     /** The room in cell cx,cy counted from the place's: the screen's own cells as they are, any other only if the map has

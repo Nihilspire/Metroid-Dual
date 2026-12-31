@@ -16,7 +16,7 @@ final class GameView extends View {
     final Object lock = new Object();
     Bitmap frame;                       // written by the emulation thread under lock
     String aspect = "4:3";              // "4:3" (8:7 pixels), "pixel" (square pixels), "stretch"
-    boolean bezels = true, hud = true, integer = false, showStats = false;
+    boolean bezels = true, hud = true, integer = false, showStats = false, smooth = false;   // smooth: SMOOTH PICTURE (0.58)
     MainActivity host;
     volatile BezelTheme theme;
     /** Overlay mode (3D view): borders only, drawn over the GL view with a hole where the picture is. */
@@ -70,6 +70,7 @@ final class GameView extends View {
             layoutGame(f.getWidth(), f.getHeight());
             px = dst.height() / f.getHeight();
             drawBezels(c, px);
+            pix.setFilterBitmap(smooth);
             c.drawBitmap(f, src, dst, pix);
         }
         drawStats(c);

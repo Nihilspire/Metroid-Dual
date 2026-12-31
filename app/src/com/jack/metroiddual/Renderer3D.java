@@ -20,7 +20,10 @@ import javax.microedition.khronos.opengles.GL10;
  * Same logic as linux/gl3d.c; tools/viewer3d/metroid3d.html is the older, smaller one.
  */
 final class Renderer3D implements GLSurfaceView.Renderer {
-    static final int SNAP = 0x3820, NT = 0x800, PAL = 0x1800, CHR = 0x1820;
+    static final int NT = 0x800, PAL = 0x1800, CHR = 0x1820;
+    static final int WR = 0x3820;    // 0.54: the enemy slots, the cartridge's work RAM $6AF4-$6B53 (status, frame, name table, type)
+    static final int PRV = 0x3880;   // 0.54: the scroll a frame before ($FC $FD $FF), then 1 if there was one
+    static final int SNAP = 0x3884;
 
     // options (set from the UI thread)
     volatile String camPreset = "tilt", back = "near";
@@ -77,7 +80,8 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         "  vec4 c = texture2D(uTex, vUv);\n" +
         "  if (uMode == 2) { if (c.a < 0.5) discard; gl_FragColor = vec4(c.rgb, 1.0); return; }\n" +
         "  if (c.a < 0.5) { if (vKind < 0.5) c = vec4(uBg * 0.55, 1.0); else discard; }\n" +
-        "  if (vKind > 4.5 && vKind < 5.5 && texture2D(uMask, vec2((vWorld.x + 0.5) / 256.0, (-vWorld.y + 0.5) / 256.0)).r > 0.5) discard;\n" +
+        "  if (vKind > 4.5 && vKind < 5.5 && vWorld.x >= 0.0 && vWorld.x < 256.0 && vWorld.y <= 0.0 && vWorld.y > -240.0\n" +
+        "      && texture2D(uMask, vec2((vWorld.x + 0.5) / 256.0, (-vWorld.y + 0.5) / 256.0)).r > 0.5) discard;\n" +   // past the screen (0.54): no mask
         "  float shade = vShade;\n" +
         "  shade *= mix(1.0, mix(1.15, 0.3, smoothstep(24.0, 160.0, distance(vWorld.xy, uLight))), uLightOn);\n" +
         "  vec3 col = c.rgb * shade; float a = 1.0;\n" +
@@ -151,6 +155,47 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         spBase = (ctrl & 0x08) != 0 ? 0x1000 : 0;
     }
     private int ntT, ntP;
+    /** Metroid's PPU strings waiting for the next vblank ($07A0: bytes used; from $07A1 an address, a control byte (bit 7 down
+     *  a column, bit 6 one byte repeated, the rest the length, 0 = 64), the bytes; a 0 ends them). The scroll in RAM is already
+     *  the next frame's, so the nametable is brought up to that frame too: else a strip the game has just sent shows the old
+     *  room for one frame at the screen's edge (0.53). Each write also goes to the quarter of the plane that mirrors the one it
+     *  names: $FA bit 3 (MirrorCntrl) set is horizontal mirroring (shafts), clear vertical (corridors); it agreed with the
+     *  nametables on 5,408 of 5,412 frames where they show it (the contents can't tell when two rooms match). Once per new
+     *  frame. The same as gl3d.c's r3d_pending. */
+    private void pending(byte[] f) {
+        java.util.Arrays.fill(ntSent, false);
+        boolean h = (f[0xFA] & 8) != 0, v = !h;
+        int i = 0x7A1, end = Math.min(0x800, 0x7A1 + u8(f[0x7A0]));
+        if (i + 2 >= end) return;
+        while (i + 2 < end && f[i] != 0) {
+            int a = (u8(f[i]) << 8) | u8(f[i + 1]), c = u8(f[i + 2]), n = (c & 63) != 0 ? c & 63 : 64, inc = (c & 0x80) != 0 ? 32 : 1;
+            boolean rep = (c & 0x40) != 0;
+            i += 3;
+            for (int j = 0; j < n; j++, a += inc) {
+                int s = rep ? i : i + j; if (s >= 0x800) break;
+                if (a < 0x2000 || a >= 0x3F00) continue;
+                int o = (a - 0x2000) & 0xFFF, k = o >> 10, x = o & 0x3FF; byte b = f[s];
+                f[NT + k * 0x400 + x] = b;
+                if (v) f[NT + (k ^ 2) * 0x400 + x] = b;
+                if (h) f[NT + (k ^ 1) * 0x400 + x] = b;
+                if (x < 0x3C0) { ntSent[(k & 1) * 32 + (x & 31)] = true; if (h) ntSent[((k ^ 1) & 1) * 32 + (x & 31)] = true; }
+            }
+            i += rep ? 1 : n;
+        }
+    }
+    private final boolean[] ntSent = new boolean[64];      // the plane's columns (0-63) the pending strings write tiles into
+    private int prevOx = Integer.MIN_VALUE, staleC = -1;  // the last new frame's scroll; a screen column the game hasn't sent yet
+    /** The column the screen has just scrolled onto, when the game hasn't sent it yet: its screen column (0 or the last), or -1.
+     *  Moved less than a column since the last frame, a column that wasn't on screen then and that no pending string writes
+     *  still holds the old room: the game sends it a frame late when a scroll starts at a room's edge (a door, leaving the start). */
+    private int edgeUnsent() {
+        if (prevOx == Integer.MIN_VALUE) return -1;
+        int p = prevOx, dx = fmod(ox - p + 256, 512) - 256, cols = fdiv(ox + 255, 8) - fdiv(ox, 8) + 1;
+        if (dx == 0 || dx >= 8 || dx <= -8) return -1;
+        if (dx > 0 && fdiv(p + dx + 255, 8) > fdiv(p + 255, 8)) return ntSent[fmod(fdiv(ox + 255, 8), 64)] ? -1 : cols - 1;
+        if (dx < 0 && fdiv(p + dx, 8) < fdiv(p, 8)) return ntSent[fmod(fdiv(ox, 8), 64)] ? -1 : 0;
+        return -1;
+    }
     private void ntTile(byte[] f, int wx, int wy) {
         wx = ((wx % 512) + 512) % 512; wy = ((wy % 480) + 480) % 480;
         int tbl = (wx >= 256 ? 1 : 0) + (wy >= 240 ? 2 : 0), x = (wx % 256) >> 3, y = (wy % 240) >> 3;
@@ -474,7 +519,8 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         float zf = D / 2f, zb = -D / 2f;
         float backZ = back.equals("far") ? -D * 2.5f : zb - 0.01f;
         // Only the cells the NES screen shows (256x224) come from the game: it writes the next room strip just outside that
-        // window while scrolling, so building more from it would show terrain drawing in.
+        // window while scrolling, so building more from it would show terrain drawing in. Its pending strips are already in
+        // (pending()), and a column it hasn't sent at all yet comes from the room (staleC, FILL SCREEN only).
         int tx0 = fdiv(ox, 8), ty0 = fdiv(oy + 8, 8), cols = fdiv(ox + 255, 8) - tx0 + 1, rows = fdiv(oy + 231, 8) - ty0 + 1;
         // NES sprite priority: a "behind background" sprite pixel is hidden wherever the background pixel is opaque.
         // Screen-space mask of opaque background pixels (door frames excluded: they sit recessed behind sprites in 3D).
@@ -526,7 +572,11 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         int u0c = (ox & 255) >> 3, v0r = fdiv(oy % 240 + 8, 8);          // the cell at r 0, c 0, counted from the place's corner
         for (int r = r0 - 1; r <= r1; r++) for (int c = c0 - 1; c <= c1; c++) {
             boolean on = r >= 0 && r < rows && c >= 0 && c < cols; int t, p, k = 0, g = (r - r0 + 1) * GC + c - c0 + 1;
-            if (on || !fill) { ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8); t = ntT; p = ntP; } else { around.tile(u0c + c, v0r + r); t = around.outT; p = around.outP; }
+            if (on && fill && c == staleC) { around.tile(u0c + c, v0r + r); t = around.outT; p = around.outP; }   // a column the game hasn't sent yet: the room's own
+            else if (on || !fill) { ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8); t = ntT; p = ntP; } else { around.tile(u0c + c, v0r + r); t = around.outT; p = around.outP; }
+            if (on && fill && (r == 0 || r == rows - 1 || c == 0 || c == cols - 1)) {   // the screen's edge: the game sends a new strip's colours a
+                around.tile(u0c + c, v0r + r); if (around.outT == t) p = around.outP;    // frame or two after its tiles, so where the tile is the room's own, its colour (0.53)
+            }
             if (on || fill) {                                            // else the picture ends here: its edge blocks get a side of their own
                 if (liquid[t] != 0) k = LIQUID;
                 else if (t < 0xA0 && !emptyTile[t]) k = SOLID | (shapedTile[t] ? 0 : FULL);        // full: hides a neighbour's side face
@@ -665,6 +715,19 @@ final class Renderer3D implements GLSurfaceView.Renderer {
             hasLight = lightMiss < 45;
             lightAmt += ((hasLight ? 1f : 0f) - lightAmt) * 0.08f;
         }
+        // enemies, doors and power-ups past the screen, under the game's own sprites, in OAM's order: items under doors (door $B0 on
+        // top) under enemies (slot $50 on top)
+        if (fill) for (int j = 0; j < 12; j++) {
+            EnSlot E = EN_ORD[j] < 6 ? en[EN_ORD[j]] : ob[EN_ORD[j] - 6];
+            if (!E.show) continue;
+            for (int k = E.n - 1; k >= 0; k--) {
+                int at = E.a[k] & 255;
+                uvRect(4 + (at & 3), E.t[k] & 255);
+                float ua = (at & 0x40) != 0 ? u1 : u0, ub = (at & 0x40) != 0 ? u0 : u1, va = (at & 0x80) != 0 ? v1 : v0, vb = (at & 0x80) != 0 ? v0 : v1;
+                float X0 = E.x[k], X1 = X0 + 8, Y0 = -E.y[k], Y1 = Y0 - 8;
+                quad(X0, Y1, 0, X1, Y1, 0, X1, Y0, 0, X0, Y0, 0, ua, vb, ub, vb, ub, va, ua, va, 1f, (at & 0x20) != 0 ? 5 : 2);
+            }
+        }
         for (int s = 63; s >= 0; s--) {          // back to front, so lower OAM slots end up on top like the NES
             int o = 0x200 + s * 4, y = u8(f[o]) + 1, t = u8(f[o + 1]), at = u8(f[o + 2]), x = u8(f[o + 3]);
             if (y >= 240 || isHud(y, t, x) || slab[s]) continue;
@@ -694,18 +757,204 @@ final class Renderer3D implements GLSurfaceView.Renderer {
         }
     }
     private static final int[] HUD_DX = { -1, 1, 0, 0, 0 }, HUD_DY = { 0, 0, -1, 1, 0 };
+    private static final int[] EN_ORD = { 11, 10, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5 };
+
+    // ------------------------------------------------------------------ enemies past the screen (0.54)
+    // The game draws an enemy only once all of it is on its screen (IsObjectVisible, bank 7 $DFDF), and one waiting to come on
+    // (status 1 or 2, not drawn yet) stands still until then, so with FILL SCREEN enemies popped in at the old screen's edge. Each
+    // enemy slot the game didn't draw this frame ($0405 bit 1 clear) is drawn here instead, from its RAM and the ROM's frame data
+    // (the game's own sprite drawer, redone), where it stands in the room, once some of it is past the screen (then until the game
+    // draws it). A waiting enemy has no frame yet: the first of its animation is used. Its place: its name table is the screen's, or
+    // the other one, which is to the right (below in a shaft) mid-scroll; with the screen square on a room, on the side a room was
+    // just loaded on (the map position moved), else the side the screen came from, kept; with nothing to go on, the side whose room
+    // the other name table holds. Moved on by how far the screen scrolled since the game drew its enemies (the frame before's
+    // scroll). One that leaves its slot past the screen is drawn 2 more frames (pipe bugs blink in and out every other frame).
+    // Same as gl3d.c.
+    private static final class EnSlot {
+        int n, hold; boolean ours, show, game;          // game: the game drew it
+        final short[] x = new short[48], y = new short[48]; final byte[] t = new byte[48], a = new byte[48];
+    }
+    private final EnSlot[] en = { new EnSlot(), new EnSlot(), new EnSlot(), new EnSlot(), new EnSlot(), new EnSlot() };
+    /** 0.55: power-ups and door bubbles the same way. 0-3: the doors in object slots $80-$B0, 4-5: the two power-up items ($0748, $0750) */
+    private final EnSlot[] ob = { new EnSlot(), new EnSlot(), new EnSlot(), new EnSlot(), new EnSlot(), new EnSlot() };
+    private EnSlot enTmp = new EnSlot();
+    private boolean sdHas;
+    private int sdVert, sdS, sdCur, sdMp, enSide, enLastU = Integer.MIN_VALUE, enLastVert;
+    private static final int[] EN_BANK = { 1, 2, 4, 3, 5 };
+    private void enForget() {
+        for (EnSlot e : en) { e.n = 0; e.hold = 0; e.ours = e.show = e.game = false; }
+        for (EnSlot e : ob) { e.n = 0; e.hold = 0; e.ours = e.show = e.game = false; }
+        sdHas = false; enSide = 0; enLastU = Integer.MIN_VALUE;
+    }
+    private static int enRb(byte[] r, int bank, int a) { int o = 16 + (a >= 0xC000 ? 7 : bank) * 0x4000 + (a & 0x3FFF); return r != null && o < r.length ? r[o] & 255 : 0xFF; }
+    private static int enRw(byte[] r, int bank, int a) { return enRb(r, bank, a) | enRb(r, bank, a + 1) << 8; }
+    private static int enSb(int v) { return v > 127 ? v - 256 : v; }
+    /** ObjectCntrl as the game sets it for the slot (a frozen or a dropped item's palette; FrameCount moves on after the enemies are drawn) */
+    private static int enOc(byte[] f, int x) {
+        int fc = (u8(f[0x2D]) - 1) & 0xFF, st = u8(f[WR + x]), oc = 0;
+        if (st == 4) { oc = 0xA1; if (u8(f[0x40D + x]) < 0x0B && (fc & 2) != 0) oc = (oc << 1) & 0xFF; }
+        else if (st == 5) oc = 0xA0 | ((fc & 2) >> 1);
+        if ((f[0x40F + x] & 0x80) != 0 && (oc & 0x80) == 0) oc = 0xA3;
+        return oc;
+    }
+    /** a waiting enemy's first frame: the start of its animation, as the game will pick it */
+    private static int enPredict(byte[] r, byte[] f, int bank, int x) {
+        int fl = u8(f[0x405 + x]), bit = (fl & 0x80) != 0 ? (fl >> 2) & 1 : fl & 1, y = ((u8(f[WR + x + 0x0E]) << 1) | bit) & 0xFF;
+        return enRb(r, bank, (u8(f[0x47]) | u8(f[0x48]) << 8) + enRb(r, bank, 0x963B + y));
+    }
+    /** an enemy's frame fr into E, with the enemy at ry, rx on screen; false: nothing to draw (or an explosion) */
+    private static boolean enDecode(byte[] r, byte[] f, int bank, int fr, int oc, int ry, int rx, EnSlot E) {
+        E.n = 0;
+        if (fr == 0xF7) return false;
+        int tbl = (fr & 0x80) != 0 ? u8(f[0x43]) | u8(f[0x44]) << 8 : u8(f[0x41]) | u8(f[0x42]) << 8;
+        return enSprites(r, bank, enRw(r, bank, tbl + ((fr * 2) & 0xFF)), u8(f[0x45]) | u8(f[0x46]) << 8, true, oc, ry, rx, E);
+    }
+    /** the frame at fp's sprites into E (DrawSpriteObject, bank 7 $DF19), placed from the table at places, with the thing at ry, rx on
+     * screen; enemy: placement 1 is nothing (the enemy drawer's rule) */
+    private static boolean enSprites(byte[] r, int bank, int fp, int places, boolean enemy, int oc, int ry, int rx, EnSlot E) {
+        E.n = 0;
+        int C = enRb(r, bank, fp), a05 = ((C >> 4) & 3) | (C & 0xC0) | 0x20, c04 = C ^ ((oc & 0x10) << 2);
+        if ((oc & 0x80) != 0) a05 = (C & 0xC0) | (oc & 0x7F);
+        int pi = 2 * (C & 15); if (enemy && pi == 2) return false;
+        int pp = enRw(r, bank, places + pi), i = 3, p = 0, dy = 0, dx = 0;
+        for (int g = 0; g < 96; g++) {
+            int t = enRb(r, bank, fp + i);
+            if (t < 0xFC) {
+                int py = enRb(r, bank, pp + p), px = enRb(r, bank, pp + p + 1);
+                if ((py & 0xF0) == 0x80 || (px & 0xF0) == 0x80) { E.n = 0; return false; }
+                int ddy = (c04 & 0x80) != 0 ? -enSb(py) - 8 : enSb(py), ddx = (c04 & 0x40) != 0 ? -enSb(px) - 8 : enSb(px);
+                if (E.n < 48) { E.y[E.n] = (short) (ry + dy + ddy); E.x[E.n] = (short) (rx + dx + ddx); E.t[E.n] = (byte) t; E.a[E.n] = (byte) (a05 ^ ((oc << 2) & 0x40)); E.n++; }
+                p += 2; i++;
+            } else if (t == 0xFC) { dy += enSb(enRb(r, bank, fp + i + 1)); dx += enSb(enRb(r, bank, fp + i + 2)); i += 3; }
+            else if (t == 0xFD) { int nb = enRb(r, bank, fp + i + 1); a05 = (oc & 0x80) != 0 ? (nb & 0xC0) | (oc & 0x7F) : nb; i += 2; }
+            else if (t == 0xFE) { p += 2; i++; }
+            else break;
+        }
+        return E.n > 0;
+    }
+    private static boolean enInside(EnSlot E) {
+        for (int k = 0; k < E.n; k++) if (E.x[k] < 0 || E.x[k] + 8 > 256 || E.y[k] < 0 || E.y[k] + 8 > 240) return false;
+        return true;
+    }
+    /** with nothing else to go on: the side whose room the other name table holds (at least half its tiles), else 0 */
+    private int enFitSide(byte[] f, int vert) {
+        int cur = f[0xFF] & 1, tbl = vert != 0 ? (cur ^ 1) * 2 : cur ^ 1, best = 480, side = 0;
+        for (int s = -1; s <= 1; s += 2) {
+            int hit = around.fitTable(f, tbl, vert != 0 ? 0 : s, vert != 0 ? s : 0);
+            if (hit > best) { best = hit; side = s; }
+        }
+        return side;
+    }
+    /** once a frame (a fresh snapshot); placed: the place on the map was found this frame */
+    private void enUpdate(byte[] f, boolean placed) {
+        byte[] r = rom; int area = f[0x74] & 15;
+        if (f[0x1D] != 0 || u8(f[0x1E]) != 3 || area > 4 || r == null) { enForget(); return; }
+        int bank = EN_BANK[area], vert = (f[0xFA] >> 3) & 1, ring = vert != 0 ? 480 : 512, SY = u8(f[0xFC]), SX = u8(f[0xFD]), cur = f[0xFF] & 1;
+        int S = vert != 0 ? SY : SX, mp = vert != 0 ? u8(f[0x4F]) : u8(f[0x50]);
+        if (sdHas && sdVert != vert) { enSide = 0; sdHas = false; }
+        if (S != 0) enSide = 1;
+        else if (sdHas) {
+            if (mp != sdMp) enSide = ((mp - sdMp) & 31) < 16 ? 1 : -1;
+            else if (sdS != 0) enSide = sdCur != cur ? -1 : 1;
+        }
+        sdHas = true; sdVert = vert; sdS = S; sdCur = cur; sdMp = mp;
+        if (enSide == 0 && placed) enSide = enFitSide(f, vert);
+        int nowO = vert != 0 ? SY + cur * 240 : SX + cur * 256, pc = f[PRV + 2] & 1;
+        int useO = f[PRV + 3] != 0 ? (vert != 0 ? u8(f[PRV]) + pc * 240 : u8(f[PRV + 1]) + pc * 256) : nowO;
+        int delta = fmod(nowO - useO + ring / 2, ring) - ring / 2;
+        boolean keep = enLastU != Integer.MIN_VALUE && enLastVert == vert;
+        int shift = keep ? fmod(useO - enLastU + ring / 2, ring) - ring / 2 : 0;
+        enLastU = useO; enLastVert = vert;
+        for (int x = 0x50; x >= 0; x -= 0x10) {
+            EnSlot E = en[x >> 4]; int st = u8(f[WR + x]), fr = u8(f[WR + x + 3]); boolean was = E.show || E.game;
+            E.show = false; E.game = false;
+            if (st != 0 && fr != 0xF7 && (f[0x405 + x] & 2) != 0) { E.n = 0; E.ours = false; E.hold = 0; E.game = true; continue; }    // the game drew it
+            if (st != 0 && fr != 0xF7) {
+                int ry = u8(f[0x400 + x]) - SY, rx = u8(f[0x401 + x]) - SX, other = (f[WR + x + 7] ^ cur) & 1, sd = enSide != 0 ? enSide : 1;
+                if (vert != 0) { if (other != 0) ry += SY != 0 ? 240 : 240 * sd; ry += delta; }
+                else { if (other != 0) rx += SX != 0 ? 256 : 256 * sd; rx += delta; }
+                if (enDecode(r, f, bank, st == 1 ? enPredict(r, f, bank, x) : fr, enOc(f, x), ry, rx, enTmp)) {
+                    // all on the screen: the game's to draw, but one shown the frame before (here or by the game) goes on being drawn
+                    // here: the game draws an enemy only while its whole hit box is on screen, a little wider than its picture
+                    en[x >> 4] = enTmp; enTmp = E; E = en[x >> 4];
+                    E.ours = true; E.hold = 0; E.game = false; E.show = was || !enInside(E); continue;
+                }
+            }
+            if (E.ours && st == 0 && !enInside(E)) E.hold = 2;
+            E.ours = false;
+            if (E.hold > 0 && keep) {
+                for (int k = 0; k < E.n; k++) { if (vert != 0) E.y[k] = (short) (E.y[k] - shift); else E.x[k] = (short) (E.x[k] - shift); }
+                E.hold--; E.show = true;
+            } else { E.hold = 0; E.n = 0; }
+        }
+        // Doors and power-ups (0.55), the same way, but the game draws them after Samus scrolls the screen, so with this frame's
+        // scroll. A door's own ObjectOnScreen ($030B) says whether the game drew it; an item's is worked out (IsObjectVisible, and the
+        // game draws an item only where its room tile is clear, $A0 up). Doors are behind the background, as the game has them: past
+        // the screen nothing hides them (on the NES screen the background hides almost none of a bubble). Nothing is held once it's gone.
+        for (int i = 0; i < 6; i++) {
+            EnSlot E = ob[i]; boolean was = E.show || E.game, here = false, game = false; int Y = 0, X = 0, nt = 0, fr = 0, oc = 0, orb = -1;
+            E.show = false; E.game = false; E.hold = 0;
+            if (i < 4) {
+                int x = 0x80 + i * 16, t = u8(f[0x307 + x]);
+                if (f[0x300 + x] != 0 && u8(f[0x303 + x]) != 0xF7) {
+                    here = true; game = f[0x30B + x] != 0; Y = u8(f[0x30D + x]); X = u8(f[0x30E + x]); nt = u8(f[0x30C + x]); fr = u8(f[0x303 + x]);
+                    oc = 0xA0 | (t == 3 ? 1 : t) | ((x & 0x10) ^ 0x10);          // its colour, and the right-hand ones mirrored (bank 1 $8BB1)
+                }
+            } else {
+                int j = (i - 4) * 8, ty = u8(f[0x748 + j]);
+                Y = u8(f[0x749 + j]); X = u8(f[0x74A + j]); nt = u8(f[0x74B + j]);
+                if (ty != 0xFF && u8(f[NT + (vert != 0 ? (nt & 1) * 2 : nt & 1) * 0x400 + (Y >> 3) * 32 + (X >> 3)]) >= 0xA0) {
+                    here = true; fr = (ty & 15) | 0x50; oc = 0x80 | ((((u8(f[0x2D]) - 1) & 0xFF) >> 1) & 3);   // UpdateItems, bank 7 $DB37
+                    orb = ty == 7 ? 1 : (ty == 6 || ty == 2) ? 0 : -1;                                       // a beam's orb: its second sprite's own palette
+                }
+            }
+            if (here && game) { E.n = 0; E.ours = false; E.game = true; continue; }
+            if (here) {
+                int ry = Y - SY, rx = X - SX, other = (nt ^ cur) & 1, sd = enSide != 0 ? enSide : 1;
+                if (vert != 0) { if (other != 0) ry += SY != 0 ? 240 : 240 * sd; } else { if (other != 0) rx += SX != 0 ? 256 : 256 * sd; }
+                int r9 = obDecode(r, bank, fr, oc, ry, rx, enTmp);
+                if (r9 >= 0) {
+                    if (i >= 4 && obGvis(f, Y, X, nt, r9)) { E.n = 0; E.ours = false; E.game = true; continue; }
+                    if (orb >= 0 && enTmp.n > 1) enTmp.a[1] = (byte) orb;
+                    ob[i] = enTmp; enTmp = E; E = ob[i];
+                    E.ours = true; E.hold = 0; E.game = false; E.show = was || !enInside(E); continue;
+                }
+            }
+            E.ours = false; E.n = 0;
+        }
+    }
+    /** an object's frame (DrawFrame, bank 7 $DE4A: FramePtrTable $860B and PlacePtrTable $86DF, the same in every area bank) into E;
+     * the radius IsObjectVisible tests, or -1: nothing to draw */
+    private static int obDecode(byte[] r, int bank, int fr, int oc, int ry, int rx, EnSlot E) {
+        E.n = 0;
+        if (fr == 0xF7) return -1;
+        int fp = enRw(r, bank, 0x860B + ((fr * 2) & 0xFF));
+        return enSprites(r, bank, fp, 0x86DF, false, oc, ry, rx, E) ? enRb(r, bank, fp + 2) : -1;
+    }
+    /** IsObjectVisible (bank 7 $DFDF) with this frame's scroll: the game draws a thing only while this holds */
+    private static boolean obGvis(byte[] f, int Y, int X, int nt, int r9) {
+        int SY = u8(f[0xFC]), SX = u8(f[0xFD]), other = (nt ^ f[0xFF]) & 1, y10 = (Y - SY) & 0xFF, x0E = (X - SX) & 0xFF;
+        if ((f[0x49] & 2) != 0) return other != 0 ? X < SX && r9 + x0E < 256 : X >= SX && r9 < x0E;
+        if (other != 0) return Y < SY && ((r9 + ((y10 - 16) & 0xFF)) & 0xFF) < 0xF0;
+        return Y >= SY && r9 < y10;
+    }
 
     @Override public void onDrawFrame(GL10 unused) {
+        boolean isNew;
         synchronized (lock) {
+            isNew = fresh;
             if (fresh) { byte[] t = current; current = pending; pending = t; fresh = false; }
         }
         byte[] f = current;
+        if (isNew) pending(f);
         view(f);
         buildAtlas(f);
         followScroll();
+        if (isNew) { staleC = edgeUnsent(); prevOx = ox; }
         byte[] r = rom;
         if (r != null && r != around.loaded()) around.load(r);
         fill = wide && around.place(f, ox, oy);
+        if (isNew) enUpdate(f, fill);
         if (fill) { fillMiss = 0; setFilling(true); }
         else if (!wide || f[0x1D] != 0 || ++fillMiss > 30) setFilling(false);      // not for the moment a room loads
 

@@ -13,8 +13,14 @@ final class Nes {
     // RETRO_DEVICE_ID_JOYPAD_* bits
     static final int B = 1, Y = 1 << 1, SELECT = 1 << 2, START = 1 << 3, UP = 1 << 4, DOWN = 1 << 5,
             LEFT = 1 << 6, RIGHT = 1 << 7, A = 1 << 8;
-    static final String[] BUTTON_NAMES = { "UP", "DOWN", "LEFT", "RIGHT", "B", "A", "SELECT", "START", "TURBO B", "TURBO A", "MENU", "FAST", "SAVE", "LOAD", "3D VIEW", "3D DEPTH +", "3D DEPTH -" };
-    static final int[] BUTTON_BITS = { UP, DOWN, LEFT, RIGHT, B, A, SELECT, START, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    /** CONTROLLER BUTTONS' functions, by index (Keymap: the index is what's saved). LINK PANEL: 0.56, SINGLE SCREEN.
+     *  REWIND: 0.57, held, no key at first (its combo is L3 & X). 0.57 names them as the playbook does (PAUSE MENU, not MENU). */
+    static final String[] BUTTON_NAMES = { "UP", "DOWN", "LEFT", "RIGHT", "B", "A", "SELECT", "START", "TURBO B", "TURBO A",
+            "PAUSE MENU", "FAST FORWARD", "QUICK SAVE", "QUICK LOAD", "3D VIEW", "3D DEPTH +", "3D DEPTH -", "LINK PANEL", "REWIND" };
+    static final int[] BUTTON_BITS = { UP, DOWN, LEFT, RIGHT, B, A, SELECT, START, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static int bit(int f) { return f >= 0 && f < BUTTON_BITS.length ? BUTTON_BITS[f] : 0; }
+    /** The turbo buttons' bits in specialBits (held). */
+    static int special(int f) { return f == 8 || f == 9 ? 1 << (f - 8) : 0; }
 
     // Metroid (USA) RAM
     static final int GAME_MODE = 0x1D, MAIN_ROUTINE = 0x1E, MAP_Y = 0x4F, MAP_X = 0x50, IN_AREA = 0x74,

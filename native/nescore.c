@@ -98,15 +98,17 @@ int nes_load(const char *path) {
   if (fread(rombuf, 1, n, f) != (size_t)n) { fclose(f); return -2; }
   fclose(f);
   struct retro_game_info gi = { path, rombuf, (size_t)n, NULL };
+  rw_clear();                      /* REWIND (0.57): a new game starts its history again */
   if (loaded) retro_unload_game();
   loaded = retro_load_game(&gi);
   if (loaded) retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
   return loaded ? 0 : -3;
 }
-void nes_unload(void) { if (loaded) retro_unload_game(); loaded = 0; }
-void nes_reset(void) { if (loaded) retro_reset(); }
+void nes_unload(void) { if (loaded) retro_unload_game(); loaded = 0; rw_clear(); }
+void nes_reset(void) { if (loaded) retro_reset(); rw_clear(); }
 void nes_set_pad(unsigned bits) { pad = bits; }
-void nes_run(void) { if (loaded) retro_run(); }
+/* A frame, then REWIND's state for it (rewind.c), unless this frame drew a step back */
+void nes_run(void) { if (loaded) { retro_run(); rw_take(); } }
 const uint16_t *nes_frame(int *w, int *h, int *fresh) { *w = fb_w; *h = fb_h; *fresh = fb_new; fb_new = 0; return fb; }
 int nes_audio(int16_t *out, int max) { int n = alen < max ? alen : max; memcpy(out, abuf, n * 2);
   memmove(abuf, abuf + n, (alen - n) * 2); alen -= n; return n; }
@@ -137,4 +139,5 @@ int nes_ppu_peek(unsigned a) {
 }
 size_t nes_state_size(void) { return loaded ? retro_serialize_size() : 0; }
 int nes_state_save(void *buf, size_t n) { return loaded && retro_serialize(buf, n); }
-int nes_state_load(const void *buf, size_t n) { return loaded && retro_unserialize(buf, n); }
+int nes_state_load(const void *buf, size_t n) { rw_clear(); return loaded && retro_unserialize(buf, n); }
+int nes_raw_state_load(const void *buf, size_t n) { return loaded && retro_unserialize(buf, n); }

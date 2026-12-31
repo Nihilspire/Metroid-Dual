@@ -13,8 +13,8 @@
   var rom = null, items = null, worldMap = null, spr = null, liveChr = null, totals = { tanks: 0, missiles: 0 };
   var ram = null, inGame = false, tickN = 0, lastChr = 0, pal = null;
   var store = window.localStorage || { getItem: function () { return null; }, setItem: function () {} };
-  var opts = load('md.opts', { reveal: false, markers: 'explored', guide: true });
-  if (opts.guide === undefined) opts.guide = true;
+  var opts = { reveal: false, markers: 'explored', guide: true }, kept = load('md.opts', {});       // the menu writes them too (0.58): any left out keeps its default
+  for (var ok in kept) if (kept[ok] != null) opts[ok] = kept[ok];
   var visited = (store.getItem('md.visited') || '').split('');
   if (visited.length !== 1024) { visited = []; for (var i = 0; i < 1024; i++) visited.push('.'); }
   var saved = load('md.passwords', []);
@@ -53,29 +53,59 @@
   window.onSession = function () { shift = 1 + Math.floor(Math.random() * 15); };
   window.onLayout = function () { resize(); };
   window.onDev = function () { draw(); };
+  /** What the menu changed (0.58): SETTINGS > LINK PANEL's rows, or a card deleted in SIGNED CARDS. Both pages keep them in the same
+   *  store; this page holds its own copies. */
+  window.onMenu = function (m) {
+    if (m.opts) {
+      for (var k in m.opts) opts[k] = m.opts[k];
+      if ('zoom' in m.opts) mapPan.x = mapPan.y = 0;
+      save('md.opts', opts); resize();
+    }
+    if (m.dropCard != null) {
+      for (var i = 0; i < hall.length; i++) if (cardId(hall[i]) === String(m.dropCard)) { hall.splice(i, 1); break; }
+      save('md.hall', hall); if (cardAt >= hall.length) cardAt = hall.length - 1;
+      draw();
+    }
+  };
+  function cardId(c) { return c.t ? String(c.t) : [c.date, c.clock, c.secs].join(' '); }        // as menu.js has it
 
   // ------------------------------------------------------------------ layout
+  function panelOn() { return DUAL && !RA && !!Native.panelOn && Native.panelOn(); }
+  var sized = false;
   function resize() {
-    var r = innerWidth / Math.max(1, innerHeight);
-    if (r >= 1) { H = 240; W = Math.max(256, Math.round(240 * r)); } else { W = 256; H = Math.round(256 / r); }
+    // a page that's hidden (LINK PANEL: OFF, the menu in play) is 0 x 0, and 256 / 0 rows would never end: the size stays as it was.
+    // A sliver is held to a shape that can be drawn (River King Dual 0.27's fault, 0.58)
+    if (!(innerWidth >= 1 && innerHeight >= 1) && sized) return;
+    sized = true;
+    var r = Math.max(0.25, Math.min(8, (innerWidth || 256) / (innerHeight || 240)));
+    if (panelOn() && innerWidth * innerHeight > 64 * 64) {        // SINGLE SCREEN's panel (0.56): whole screen pixels per page pixel, centred, so the font stays even
+      var d = window.devicePixelRatio || 1, pw = Math.round(innerWidth * d), ph = Math.round(innerHeight * d);
+      var n = Math.max(1, Math.min(Math.floor(ph / 240), Math.floor(pw / 256)));
+      W = Math.floor(pw / n); H = Math.floor(ph / n);
+      cv.style.width = (W * n / d) + 'px'; cv.style.height = (H * n / d) + 'px';
+      cv.style.left = Math.floor((pw - W * n) / 2) / d + 'px'; cv.style.top = Math.floor((ph - H * n) / 2) / d + 'px';
+    } else {
+      cv.style.width = cv.style.height = cv.style.left = cv.style.top = '';
+      if (r >= 1) { H = 240; W = Math.max(256, Math.round(240 * r)); } else { W = 256; H = Math.round(256 / r); }
+    }
     cv.width = W; cv.height = H;
     ctx.imageSmoothingEnabled = false;
-    var sc = innerHeight / Math.max(1, H);
+    var sc = cv.getBoundingClientRect().height / Math.max(1, H) || innerHeight / Math.max(1, H);
     ROW = Math.max(14, Math.ceil(48 / sc));
-    var tabH = ROW;
+    var tabH = Math.round(ROW * ([1, 1.4, 1.8][opts.tabSize] || 1));     // TAB SIZE (0.58, the menu's LINK PANEL page)
     layout = { tabY: H - tabH };
     if (W >= 300) {                       // landscape: status column on the left
       layout.a = { x: 4, y: 4 }; layout.b = { x: 4, y: 88 };
       layout.pane = { x: 136, y: 2, w: W - 138, h: H - tabH - 4 };
-      tabs = ['map', 'options'];
+      tabs = ['map', 'password', 'options'];
     } else if (H >= 300) {                // portrait: status across the top
       layout.a = { x: 0, y: 4 }; layout.b = { x: 130, y: 4 };
       layout.pane = { x: 0, y: 88, w: W, h: H - tabH - 90 };
-      tabs = ['map', 'options'];
+      tabs = ['map', 'password', 'options'];
     } else {                              // small: everything behind tabs
       layout.a = { x: 64, y: 8 }; layout.b = { x: 64, y: 96 };
       layout.pane = { x: 0, y: 2, w: W, h: H - tabH - 4 };
-      tabs = ['status', 'map', 'options'];
+      tabs = ['status', 'map', 'password', 'options'];
       layout.small = true;
     }
     if (tabs.indexOf(tab) < 0) tab = tabs[0];
@@ -106,19 +136,32 @@
       var p = Native.pal(); if (p && p.length === 64) { pal = []; for (var i = 0; i < 32; i++) pal.push(parseInt(p.substr(i * 2, 2), 16)); }
       var c = Native.chr(); if (c) liveChr = G.b64(c);
     }
+    tourTick();
     draw();
   }
 
   // ------------------------------------------------------------------ drawing
   function draw() {
     ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
-    buttons = []; mapBox = null;
+    buttons = []; mapBox = null; sigBox = null; optPane = null; tourBox = {}; tourShown = false;
     if (!ram || !rom) { idle(); return; }
-    if (ram.ending[0] === 1) { missionReport(); return; }
+    // The ending (0.56, Dual Playbook 05 "End report"): its card through the ending and credits; CLOSE holds until they're over
+    var ending = ram.ending[0] === 1;
+    if (!ending) {
+      reportClosed = false;
+      if (report && !report.manual) { if (report.inked && !report.saved) report.manual = true; else report = null; }   // a signature started keeps it
+    } else if (!report && !reportClosed) { report = newReport(); cardAt = -1; }
+    if (report) { drawCard(report, false); return; }
+    if (ending) { idle('MISSION COMPLETE', lastEnd && !lastEnd.saved ? 'YOUR CARD WAITS IN OPTIONS' : 'CARD SIGNED'); return; }
+    if (cardAt >= 0 && cardAt < hall.length) { drawCard(hall[hall.length - 1 - cardAt], true); return; }   // SIGNED CARDS
+    cardAt = -1;
     if (!inGame) { var q = quietScreen(); idle(q[0], q[1]); return; }     // RAM holds no game yet
-    report = null;
+    tourApply();
     var whole = tab === 'options' && statesView && !RA;           // the SAVE STATES page takes the whole page; the status waits
-    if (!whole && (!layout.small || tab === 'status')) { blockA(layout.a.x, layout.a.y); blockB(layout.b.x, layout.b.y); }
+    if (!whole && (!layout.small || tab === 'status')) {
+      blockA(layout.a.x, layout.a.y); blockB(layout.b.x, layout.b.y);
+      mark('status', layout.a.x, layout.a.y, 128, 76); mark('progress', layout.b.x, layout.b.y, 128, 84);
+    }
     if (tab !== 'status') {
       var p = whole ? { x: 0, y: 2, w: W, h: layout.tabY - 4 } : layout.pane;
       if (!layout.small) frameBox(p.x, p.y, p.w, p.h);
@@ -127,6 +170,7 @@
       else if (tab === 'options') drawOptions(p);
     }
     drawTabs();
+    if (tourLive()) drawTour();
   }
 
   var stars = [];
@@ -260,73 +304,119 @@
 
   // ------------------------------------------------------------------ mission report (ending)
   // Shown while the game's ending plays ($6883 AtEnding = 1). The date/time and stats are captured once when the
-  // ending starts. Below the report is a signature field the player draws their name in with a finger; strokes are
-  // kept at the page's logical resolution so they look like NES pixels. SAVE stores the run with the signature
+  // ending starts. Beside the report's stats is a signature field the player draws their name in with a finger; strokes
+  // are kept at the page's logical resolution so they look like NES pixels. SAVE stores the run with the signature
   // (a small PNG) in localStorage (md.hall).
-  var report = null, hall = load('md.hall', []), sigBox = null, drawing = null;
-  function missionReport() {
-    if (!report) {
-      var st = M.status(ram), now = new Date();
-      report = { date: now.getFullYear() + '-' + pad(now.getMonth() + 1, 2) + '-' + pad(now.getDate(), 2),
-                 clock: pad(now.getHours(), 2) + ':' + pad(now.getMinutes(), 2),
-                 t: now.getTime(), secs: M.playSeconds(st.age, 0), ending: ram.endType[0] || M.ending(st.age).rank,
-                 col: M.collection(ram, items), saved: false, sig: null, sw: 0, sh: 0 };
-    }
-    var r = report, cx = W / 2, y = 6;
+  // 0.56 (Dual Playbook 05, "End report"; Metroid Fusion Dual 0.12's card): the date and time sit beside the signature with
+  // CLEAR, SAVE and CLOSE under them, all in view at every shape; the field never changes size (that would clear it).
+  // CLOSE holds until the ending is over (reportClosed), so the next poll doesn't open a blank card; the page goes quiet
+  // meanwhile. A signature that's been started keeps its card after the ending until it's saved or closed. Each ending's
+  // card is kept unsigned (md.lastEnd) until it's signed, so one missed in the credits comes back from OPTIONS > END CARD
+  // (River King Dual's). Signed cards are under OPTIONS > SIGNED CARDS, read-only and newest first (cardAt), as the
+  // playbook asks of any list that's kept.
+  var report = null, reportClosed = false, hall = load('md.hall', []), lastEnd = load('md.lastEnd', null), sigBox = null, drawing = null;
+  var cardAt = -1, cardImg = {};
+  if (!Array.isArray(hall)) hall = [];
+  function newReport() {
+    var st = M.status(ram), now = new Date();
+    var e = { date: now.getFullYear() + '-' + pad(now.getMonth() + 1, 2) + '-' + pad(now.getDate(), 2),
+              clock: pad(now.getHours(), 2) + ':' + pad(now.getMinutes(), 2), t: now.getTime(), secs: M.playSeconds(st.age, 0),
+              ending: ram.endType[0] || M.ending(st.age).rank, col: M.collection(ram, items),
+              dev: !!(window.Native && Native.devUsed && Native.devUsed()), saved: false };
+    lastEnd = e; save('md.lastEnd', lastEnd);
+    return cardOf(e, false);
+  }
+  function cardOf(e, manual) {
+    return { date: e.date, clock: e.clock, t: e.t, secs: e.secs, ending: e.ending, col: e.col, dev: !!e.dev, manual: manual,
+             saved: false, inked: false, sig: null, sw: 0, sh: 0 };
+  }
+  function closeReport() {
+    if (report && !report.manual && ram && ram.ending[0] === 1) reportClosed = true;
+    report = null; drawing = null; sigBox = null;
+  }
+  /** The card: the live report (or one from END CARD), or with past set a signed one from the hall, read-only. */
+  function drawCard(r, past) {
+    var cx = W / 2, y = 6, col = r.col || null;
     stars.forEach(function (st, i) {
       if ((tickN + i * 7) % 40 < 26) { ctx.fillStyle = [C.blue, C.white, C.orange, C.pink][st[2]]; ctx.fillRect(Math.floor(st[0] * W), Math.floor(st[1] * H), 1, 1); }
     });
-    G.textC(ctx, 'MISSION REPORT', cx, y, C.orange); y += 12;
-    G.textC(ctx, r.date + '  ' + r.clock, cx, y, C.white); y += 14;
-    // stats: two columns when the screen is wide enough (4:3 landscape), one otherwise
-    var rows = [['TIME', hms(r.secs), C.white], ['ENDING', r.ending + '/5', r.ending >= 4 ? C.yellow : C.white],
-                ['ITEMS', r.col.percent + '%', C.yellow], ['E-TANKS', r.col.tanks + '/' + r.col.tanksTotal, C.blue],
-                ['MISSILES', r.col.missiles + '/' + r.col.missilesTotal, C.orange], ['GEAR', r.col.gear + '/' + r.col.gearTotal, C.green]];
+    G.textC(ctx, 'MISSION REPORT', cx, y, C.orange); y += 14;
+    // stats: two columns when the screen is wide enough (4:3 landscape), one otherwise. Cards signed before 0.56 kept only the percent.
+    var rows = [['TIME', hms(r.secs || 0), C.white], ['ENDING', r.ending + '/5', r.ending >= 4 ? C.yellow : C.white],
+                ['ITEMS', (col ? col.percent : r.percent || 0) + '%', C.yellow]];
+    if (col) rows.push(['E-TANKS', col.tanks + '/' + col.tanksTotal, C.blue], ['MISSILES', col.missiles + '/' + col.missilesTotal, C.orange],
+                       ['GEAR', col.gear + '/' + col.gearTotal, C.green]);
     var cols = W >= 300 ? 2 : 1, colW = Math.floor((W - 16) / cols), per = Math.ceil(rows.length / cols);
     rows.forEach(function (row, i) {
       var c = Math.floor(i / per), rr = i % per, x0 = 8 + c * colW + (c ? 6 : 0), x1 = 8 + (c + 1) * colW - (c ? 0 : 6);
       G.text(ctx, row[0], x0, y + rr * 11, C.lgrey); G.textR(ctx, row[1], x1, y + rr * 11, row[2]);
     });
     y += per * 11 + 2;
-    if (window.Native && Native.devUsed && Native.devUsed()) { G.textC(ctx, 'DEV CODES USED', cx, y, C.red); y += 10; r.dev = true; }
-    y += 4;
-    // signature field
-    G.text(ctx, r.saved ? 'SIGNED' : 'SIGN YOUR NAME', 8, y, r.saved ? C.green : C.orange);
+    if (r.dev) { G.textC(ctx, 'DEV CODES USED', cx, y, C.red); y += 10; }
+    y += 2;
+    var signed = past || r.saved;
+    G.text(ctx, signed ? 'SIGNED' : 'SIGN YOUR NAME', 8, y, signed ? C.green : C.orange);
+    if (past) G.textR(ctx, (cardAt + 1) + '/' + hall.length, W - 8, y, C.lgrey);
     y += 11;
-    var bx = 8, bw = W - 16, by = y, bh = Math.max(40, H - y - 22);
-    if (!r.sig || r.sw !== bw || r.sh !== bh) { r.sig = new Uint8Array(bw * bh); r.sw = bw; r.sh = bh; }
-    sigBox = r.saved ? null : { x: bx, y: by, w: bw, h: bh };
+    // the field, and beside it the date, the time and the buttons, all in view
+    var sideW = Math.max(56, String(r.date).length * 8 + 6), bx = 8, bw = W - 16 - sideW - 4, by = y, bh = Math.max(48, H - 4 - y), sideX = W - 8 - sideW;
     ctx.fillStyle = '#05082a'; ctx.fillRect(bx, by, bw, bh);
     ctx.fillStyle = C.navy; ctx.fillRect(bx, by, bw, 1); ctx.fillRect(bx, by + bh - 1, bw, 1); ctx.fillRect(bx, by, 1, bh); ctx.fillRect(bx + bw - 1, by, 1, bh);
     ctx.fillStyle = '#1c2460'; ctx.fillRect(bx + 8, by + bh - 10, bw - 16, 1);          // signing line
-    ctx.fillStyle = C.white;
-    for (var i = 0; i < r.sig.length; i++) if (r.sig[i]) ctx.fillRect(bx + (i % bw), by + Math.floor(i / bw), 1, 1);
+    if (past) {
+      // signed on another screen shape, maybe: at 1:1, on the signing line, centred, cut to the field
+      var im = cardImg[r.t];
+      if (im === undefined && r.sig) { cardImg[r.t] = null; var img = new Image(); img.onload = function () { cardImg[r.t] = img; draw(); }; img.src = r.sig; }
+      if (im) {
+        var iw = Math.min(im.width, bw - 2), ih = Math.min(im.height, bh - 2);
+        ctx.drawImage(im, Math.floor((im.width - iw) / 2), im.height - ih, iw, ih, bx + 1 + Math.floor((bw - 2 - iw) / 2), by + bh - 1 - ih, iw, ih);
+      }
+    } else {
+      if (!r.sig || r.sw !== bw || r.sh !== bh) { r.sig = new Uint8Array(bw * bh); r.sw = bw; r.sh = bh; r.inked = false; }
+      sigBox = r.saved ? null : { x: bx, y: by, w: bw, h: bh };
+      ctx.fillStyle = C.white;
+      for (var i = 0; i < r.sig.length; i++) if (r.sig[i]) ctx.fillRect(bx + (i % bw), by + Math.floor(i / bw), 1, 1);
+    }
+    G.textC(ctx, r.date, sideX + sideW / 2, by + 2, C.white);
+    G.textC(ctx, r.clock, sideX + sideW / 2, by + 12, C.white);
+    var btnH = Math.max(13, Math.min(ROW, Math.floor((bh - 24) / 3) - 4)), ty = by + 24;
+    var side = function (label, fn) { bigButton(label, sideX, ty, sideW, btnH, false, fn); ty += btnH + 4; };
+    if (past) {
+      side('CLOSE', function () { cardAt = -1; });
+      if (cardAt < hall.length - 1) side('OLDER', function () { cardAt++; });
+      if (cardAt > 0) side('NEWER', function () { cardAt--; });
+      return;
+    }
     if (!r.saved) {
-      var ty = by + bh + 7;
-      button('CLEAR', W - 120, ty, 48, function () { r.sig.fill(0); });
-      button('SAVE', W - 64, ty, 48, function () {
-        if (!r.sig.some(function (v) { return v; })) return;
+      side('CLEAR', function () { r.sig.fill(0); r.inked = false; });
+      side('SAVE', function () {
+        if (!r.inked) return;
         var oc = document.createElement('canvas'); oc.width = bw; oc.height = bh;
         var ox = oc.getContext('2d'); ox.fillStyle = '#fff';
         for (var k = 0; k < r.sig.length; k++) if (r.sig[k]) ox.fillRect(k % bw, Math.floor(k / bw), 1, 1);
-        hall.push({ dev: !!r.dev, sig: oc.toDataURL('image/png'), date: r.date, clock: r.clock, secs: r.secs, ending: r.ending, percent: r.col.percent, t: r.t });
-        hall = hall.slice(-20); save('md.hall', hall); r.saved = true;
+        hall.push({ dev: !!r.dev, sig: oc.toDataURL('image/png'), date: r.date, clock: r.clock, secs: r.secs, ending: r.ending,
+                    percent: col ? col.percent : 0, col: col, t: r.t });
+        hall = hall.slice(-20); save('md.hall', hall); r.saved = true; sigBox = null;
+        if (lastEnd && lastEnd.t === r.t) { lastEnd.saved = true; save('md.lastEnd', lastEnd); }
       });
     }
+    side('CLOSE', closeReport);
   }
   function sigPlot(x0, y0, x1, y1) {           // Bresenham line in logical pixels, 1 px pen
     var r = report, b = sigBox; if (!r || !b) return;
     var dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx + dy;
     for (var n = 0; n < 2000; n++) {
       var px = x0 - b.x, py = y0 - b.y;
-      if (px >= 1 && py >= 1 && px < b.w - 1 && py < b.h - 1) r.sig[py * b.w + px] = 1;
+      if (px >= 1 && py >= 1 && px < b.w - 1 && py < b.h - 1) { r.sig[py * b.w + px] = 1; r.inked = true; }
       if (x0 === x1 && y0 === y1) break;
       var e2 = 2 * err;
       if (e2 >= dy) { err += dy; x0 += sx; }
       if (e2 <= dx) { err += dx; y0 += sy; }
     }
   }
-  function logical(e) { return [Math.floor(e.clientX * W / innerWidth), Math.floor(e.clientY * H / innerHeight)]; }
+  // page pixels under a touch; the canvas is smaller than the window in the SINGLE SCREEN panel (0.56)
+  function pageXY(e) { var b = cv.getBoundingClientRect(); return [(e.clientX - b.left) * W / Math.max(1, b.width), (e.clientY - b.top) * H / Math.max(1, b.height)]; }
+  function logical(e) { var p = pageXY(e); return [Math.floor(p[0]), Math.floor(p[1])]; }
   cv.addEventListener('pointerdown', function (e) {
     var p = logical(e), b = sigBox;
     if (report && b && p[0] >= b.x && p[0] < b.x + b.w && p[1] >= b.y && p[1] < b.y + b.h) {
@@ -401,8 +491,12 @@
     opts.zoom = opts.zoom === 'whole' ? 'near' : 'whole'; opts.tapped = true; save('md.opts', opts);
     mapPan.x = mapPan.y = 0;
   }
+  // NEXT (0.57, Dual Playbook 05 "NEXT guide": spoilers hidden until tapped, as Metroid Fusion Dual 0.12 has it): the step
+  // tapped open, by its name; the next step hides again, and a tap hides it. Metroid Dual only: Metroid Link shows it at once.
+  var NEXT_TAP = DUAL && !RA, nextShown = '';
   function drawMap(p) {
-    var textH = 34, areaH = p.h - textH - 4, gd0 = opts.guide ? M.guide(ram, items) : null;
+    var textH = 34, areaH = p.h - textH - 4, gdAll = opts.guide ? M.guide(ram, items) : null;
+    var gd0 = gdAll && (!NEXT_TAP || nextShown === gdAll.name) ? gdAll : null;     // the guide as drawn: only once tapped open
     var near = opts.zoom !== 'whole' && inGame;
     var x0 = 31, y0 = 31, x1 = 0, y1 = 0, any = false, cell, mx, my;
     var addCell = function (x, y) { any = true; if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; };
@@ -510,8 +604,20 @@
     ctx.restore();
     // tap the map to switch between the close-up and the whole map
     mapBox = { x: p.x, y: p.y, w: p.w, h: areaH + 2, near: near };   // taps and drags here: see the pointer handlers
+    mark('map', p.x + 1, p.y + 1, p.w - 2, areaH + 2);
     if (inGame && !opts.tapped) G.textR(ctx, 'TAP: WHOLE MAP', p.x + p.w - 4, p.y + areaH - 8, ZM.dim);   // until the first tap
     var ly = p.y + p.h - textH, dir = '';
+    if (gdAll && ly + 8 <= p.y + p.h) {
+      var nh = Math.min(22, p.y + p.h - ly + 1), stepName = gdAll.name;
+      mark('next', p.x + 2, ly - 2, p.w - 4, nh);
+      if (NEXT_TAP) buttons.push({ x: p.x + 2, y: ly - 2, w: p.w - 4, h: nh, label: 'NEXT',
+        fn: function () { nextShown = nextShown === stepName ? '' : stepName; } });
+    }
+    if (gdAll && !gd && ly + 8 <= p.y + p.h) {                   // hidden: the step's name and the way stay a tap away
+      G.text(ctx, 'NEXT', p.x + 4, ly, C.orange);
+      G.text(ctx, 'TAP TO SHOW', p.x + 40, ly, C.lgrey);
+      ly += 10;
+    }
     if (gd && ly + 8 <= p.y + p.h) {
       G.text(ctx, 'NEXT', p.x + 4, ly, C.orange);
       G.text(ctx, gd.name, p.x + 40, ly, C.yellow);
@@ -553,36 +659,48 @@
   function isOpen(x, y) { return x >= 0 && y >= 0 && x < 32 && y < 32 && visited[y * 32 + x] !== '.'; }
 
   // ------------------------------------------------------------------ password
+  // The password the game would give you now (CalculatePassword, ported in metroid.js), in the game's letters.
+  // KEEP adds it to a list (8 at most), NEW spells the same game another way (the game's shift byte). A tab since 0.59.
+  var pwMsgT = 0;
   function drawPassword(p) {
     var cx = p.x + p.w / 2, y = p.y + 8;
+    ctx.save(); ctx.beginPath(); ctx.rect(p.x + 1, p.y + 1, p.w - 2, p.h - 2); ctx.clip();
     G.textC(ctx, 'PASSWORD', cx, y, C.orange);
-    var pw = M.password(ram, items, shift), txt = M.pwText(pw.chars);
-    pwCache = txt;
-    var sc = p.w >= 230 ? 2 : 1;
-    var rowW = 13 * 8 * sc, x0 = Math.round(cx - rowW / 2);
-    for (var r = 0; r < 2; r++) {
-      G.text(ctx, txt.substr(r * 12, 6), x0, y + 16 + r * 14 * sc, C.green, sc);
-      G.text(ctx, txt.substr(r * 12 + 6, 6), x0 + 7 * 8 * sc, y + 16 + r * 14 * sc, C.green, sc);
+    var ly;
+    if (!inGame || !items) {
+      G.textC(ctx, 'IT SHOWS HERE', cx, y + 22, C.lgrey);
+      G.textC(ctx, 'WHILE YOU PLAY', cx, y + 34, C.lgrey);
+      ly = y + 56;
+    } else {
+      var pw = M.password(ram, items, shift), txt = M.pwText(pw.chars);
+      pwCache = txt;
+      var sc = p.w >= 230 ? 2 : 1;
+      var rowW = 13 * 8 * sc, x0 = Math.round(cx - rowW / 2);
+      for (var r = 0; r < 2; r++) {
+        G.text(ctx, txt.substr(r * 12, 6), x0, y + 16 + r * 14 * sc, C.green, sc);
+        G.text(ctx, txt.substr(r * 12 + 6, 6), x0 + 7 * 8 * sc, y + 16 + r * 14 * sc, C.green, sc);
+      }
+      var a = ram.area[0] & 15;
+      var yy = y + 18 + 28 * sc;
+      G.textC(ctx, 'RESUMES IN ' + (M.AREAS[a] || '?'), cx, yy, C.lgrey);
+      if (got58()) G.textC(ctx, 'TOURIAN RESETS', cx, yy + 10, C.red);
+      var by = yy + (got58() ? 22 : 14), bw = Math.min(72, Math.floor((p.w - 24) / 2));
+      bigButton(pwMsgT > tickN ? 'KEPT' : 'KEEP', cx - bw - 4, by, bw, ROW, pwMsgT > tickN, function () {
+        saved.unshift({ pw: pwCache, area: M.AREAS[a] || '', t: Date.now() });
+        saved = saved.slice(0, 8); save('md.passwords', saved); pwMsgT = tickN + 30;
+      });
+      bigButton('NEW', cx + 4, by, bw, ROW, false, function () { shift = shift % 15 + 1; });
+      ly = by + ROW + 8;
     }
-    var a = ram.area[0] & 15;
-    var yy = y + 18 + 28 * sc;
-    G.textC(ctx, 'RESUMES IN ' + (M.AREAS[a] || '?'), cx, yy, C.lgrey);
-    if (got58()) G.textC(ctx, 'TOURIAN RESETS', cx, yy + 10, C.red);
-    var by = yy + 22;
-    button('KEEP', cx - 36, by, 32, function () {
-      saved.unshift({ pw: pwCache, area: M.AREAS[a] || '', t: Date.now() });
-      saved = saved.slice(0, 8); save('md.passwords', saved);
-    });
-    button('NEW', cx + 4, by, 32, function () { shift = shift % 15 + 1; });
-    var ly = by + 16;
     saved.forEach(function (s, i) {
-      if (ly + 8 > p.y + p.h - 2) return;
+      if (ly + 17 > p.y + p.h - 2) return;
       G.text(ctx, s.pw.substr(0, 6) + ' ' + s.pw.substr(6, 6), p.x + 4, ly, C.white);
       G.text(ctx, s.pw.substr(12, 6) + ' ' + s.pw.substr(18, 6), p.x + 4, ly + 9, C.white);
       G.textR(ctx, s.area.substr(0, 4), p.x + p.w - 4, ly, C.lgrey);
       var d = new Date(s.t); G.textR(ctx, pad(d.getHours(), 2) + ':' + pad(d.getMinutes(), 2), p.x + p.w - 4, ly + 9, C.grey);
       ly += 22;
     });
+    ctx.restore();
   }
   function got58() { return !!M.collected(ram, items)[58]; }
 
@@ -592,13 +710,15 @@
   function drawOptions(p) {
     optPane = p;
     if (statesView && !RA) { drawStates(p); return; }
+    if (optContentH && optScroll > Math.max(0, optContentH - p.h + 8)) optScroll = Math.max(0, optContentH - p.h + 8);   // the last draw's length
     ctx.save(); ctx.beginPath(); ctx.rect(p.x + 1, p.y + 1, p.w - 2, p.h - 2); ctx.clip();
     var x = p.x + 8, y0 = p.y + 8 - optScroll, y = y0;
     var vis = function (yy) { return yy > p.y && yy + 8 < p.y + p.h; };
     // --- save states
     var slots = [];
     if (DUAL && !RA) {                    // the Dual: one row opens the SAVE STATES page (DUAL PLAYBOOK 12-save-states.md)
-      optionV(vis, 'SAVE STATES', '>', x, y, p.w, function () { statesView = true; slotArm = null; optScroll = 0; }); y += ROW;
+      optionV(vis, 'SAVE STATES', '>', x, y, p.w, function () { statesView = true; slotArm = null; optScroll = 0; });
+      mark('states', x - 4, y - 3, p.w - 8, ROW); y += ROW;
     } else {
       G.text(ctx, 'SAVE STATES', x, y, C.orange);
       if (optMsgT > tickN) G.textR(ctx, optMsg, x + p.w - 16, y, C.green);
@@ -639,6 +759,7 @@
     y += Math.ceil(slots.length / cols) * (ch + gap);
     y += 6;
     // --- map
+    var mapY = y;
     G.text(ctx, 'MAP', x, y, C.orange); y += 14;
     optionV(vis, 'ALL ROOMS', opts.reveal ? 'ON' : 'OFF', x, y, p.w, function () { opts.reveal = !opts.reveal; save('md.opts', opts); }); y += ROW;
     optionV(vis, 'GUIDE', opts.guide ? 'ON' : 'OFF', x, y, p.w, function () { opts.guide = !opts.guide; save('md.opts', opts); }); y += ROW;
@@ -650,6 +771,7 @@
       if (confirmClear > tickN) { for (var i = 0; i < 1024; i++) visited[i] = '.'; store.setItem('md.visited', visited.join('')); confirmClear = 0; }
       else confirmClear = tickN + 45;
     }); y += ROW;
+    mark('maprows', x - 4, mapY - 3, p.w - 8, y - mapY);
     // --- 3D
     if (DUAL && Native.settings3d) {
       var s3 = {}; try { s3 = JSON.parse(Native.settings3d()); } catch (e) {}
@@ -673,8 +795,13 @@
       else { G.text(ctx, 'HOST', x, y, C.white); G.textR(ctx, host, x + p.w - 16, y, C.blue); y += 14; }
       if (Native.pickRom) { optionV(vis, 'CHANGE ROM', '', x, y, p.w, function () { Native.pickRom(); }); y += ROW; }
     }
+    // --- the ending's cards (0.56): the last ending's, until it's signed (one missed in the credits isn't lost), and those signed
+    if (lastEnd && !lastEnd.saved) { optionV(vis, 'END CARD', '>', x, y, p.w, function () { report = cardOf(lastEnd, true); cardAt = -1; }); y += ROW; }
+    if (hall.length) { optionV(vis, 'SIGNED CARDS', String(hall.length), x, y, p.w, function () { cardAt = 0; }); y += ROW; }
+    if (DUAL && !RA) { optionV(vis, 'APP TOUR', '', x, y, p.w, function () { tourBegin(); }); y += ROW; }       // 0.56: the Link tour again
     if (DUAL) { optionV(vis, RA ? 'RETROARCH MENU' : 'PAUSE GAME', '', x, y, p.w, function () { Native.menu(); }); y += ROW; }
     if (DUAL && Native.overlay && Native.overlay()) { optionV(vis, 'BACK TO GAME', '', x, y, p.w, function () { Native.close(); }); y += ROW; }
+    else if (panelOn() && Native.panel) { optionV(vis, 'BACK TO GAME', '', x, y, p.w, function () { Native.panel(false); }); if (vis(y + ((ROW - 14) >> 1))) mark('back', x - 4, y - 3, p.w - 8, ROW); y += ROW; }
     G.text(ctx, (RA ? 'METROID LINK ' : 'METROID DUAL ') + (DUAL ? Native.version() : ''), x, y + 4, C.grey);
     y += 16;
     optContentH = y - y0;
@@ -697,13 +824,13 @@
     var ty = y + ((ROW - 14) >> 1);
     G.text(ctx, label, x, ty, C.white);
     if (value) G.textR(ctx, value, x + w - 16, ty, C.blue);
-    buttons.push({ x: x - 4, y: y - 3, w: w - 8, h: ROW, fn: fn });
+    buttons.push({ x: x - 4, y: y - 3, w: w - 8, h: ROW, fn: fn, label: label });
   }
   function bigButton(label, x, y, w, h, hot, fn) {
     ctx.fillStyle = hot ? '#3a1800' : C.navy; ctx.fillRect(x, y, w, h);
     ctx.fillStyle = hot ? C.orange : C.blue; ctx.fillRect(x, y, w, 1); ctx.fillRect(x, y + h - 1, w, 1);
     G.textC(ctx, label, x + w / 2, y + Math.floor((h - 7) / 2), C.white);
-    buttons.push({ x: x, y: y, w: w, h: h, fn: fn });
+    buttons.push({ x: x, y: y, w: w, h: h, fn: fn, label: label });
   }
   // save-state screenshots, cached by slot + save time so a fresh save reloads its picture
   var thumbCache = {};
@@ -724,6 +851,7 @@
 
   // ------------------------------------------------------------------ tabs
   var TAB_NAMES = { status: 'STATUS', map: 'MAP', password: 'PASSWORD', options: 'OPTIONS' };
+  var TAB_SHORT = { password: 'PASS' };          // four tabs on a small Link screen: PASSWORD doesn't fit (0.59)
   // SAVE STATES in the Dual: four cards that fit the pane (2x2; one row on a pane over 3:1, one column on a narrow portrait one),
   // each with its picture, SLOT n, the date, SAVE and LOAD; the same rules as the pause menu. BACK returns to OPTIONS.
   var MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
@@ -826,12 +954,15 @@
   function drawTabs() {
     var y = layout.tabY, w = Math.floor(W / tabs.length);
     ctx.fillStyle = C.navy; ctx.fillRect(0, y, W, 1);
+    mark('tabs', 0, y, W, H - y);
     tabs.forEach(function (t, i) {
       var sel = t === tab, x = i * w;
       if (sel) { ctx.fillStyle = '#0c1450'; ctx.fillRect(x, y + 1, w, H - y - 1); ctx.fillStyle = C.orange; ctx.fillRect(x + 4, H - 2, w - 8, 1); }
-      var name = TAB_NAMES[t]; if (name.length * 8 > w - 4) name = name.substr(0, Math.floor((w - 4) / 8));
+      var name = TAB_NAMES[t];
+      if (name.length * 8 > w - 4) name = TAB_SHORT[t] && TAB_SHORT[t].length * 8 <= w - 4 ? TAB_SHORT[t] : name.substr(0, Math.floor((w - 4) / 8));
       G.textC(ctx, name, x + w / 2, y + Math.floor((H - y - 7) / 2), sel ? C.white : C.lgrey);
       buttons.push({ x: x, y: y, w: w, h: H - y, fn: function () { tab = t; statesView = false; slotArm = null; } });
+      mark('tab_' + t, x, y, w, H - y);
     });
   }
 
@@ -845,14 +976,14 @@
   }
   cv.addEventListener('pointermove', function (e) {
     if (!optDrag) return;
-    var y = e.clientY * H / innerHeight, dy = y - optDrag.y;
+    var y = pageXY(e)[1], dy = y - optDrag.y;
     if (Math.abs(dy) > 4) optDrag.moved = true;
     if (optDrag.moved) { optScroll = Math.max(0, optDrag.s - dy); draw(); }
   });
   function inMap(x, y) { var b = mapBox; return b && x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h; }
   cv.addEventListener('pointermove', function (e) {
     if (!mapDrag || e.pointerId !== mapDrag.id) return;
-    var x = e.clientX * W / innerWidth, y = e.clientY * H / innerHeight, dx = x - mapDrag.x, dy = y - mapDrag.y;
+    var q = pageXY(e), x = q[0], y = q[1], dx = x - mapDrag.x, dy = y - mapDrag.y;
     if (!mapDrag.moved && Math.abs(dx) + Math.abs(dy) > 5) mapDrag.moved = true;
     if (mapDrag.moved && mapDrag.near) { mapPan.x = mapDrag.px + dx; mapPan.y = mapDrag.py + dy; draw(); }
   });
@@ -860,12 +991,13 @@
     if (mapDrag && e.pointerId === mapDrag.id) { var md = mapDrag; mapDrag = null; if (!md.moved) { toggleZoom(); draw(); } return; }
     if (!optDrag) return;
     var d = optDrag; optDrag = null;
-    if (!d.moved) tapAt(e.clientX * W / innerWidth, e.clientY * H / innerHeight);
+    if (!d.moved) { var q = pageXY(e); tapAt(q[0], q[1]); }
   });
   cv.addEventListener('pointerdown', function (e) {
-    var x = e.clientX * W / innerWidth, y = e.clientY * H / innerHeight;
-    if (!report && inOptions(x, y)) { optDrag = { y: y, s: optScroll, moved: false }; return; }
-    if (!report && inMap(x, y)) {
+    var q = pageXY(e), x = q[0], y = q[1];
+    if (tourShown) { tapAt(x, y); return; }                  // the tour's card takes every tap: no drags under it
+    if (!report && cardAt < 0 && inOptions(x, y)) { optDrag = { y: y, s: optScroll, moved: false }; return; }
+    if (!report && cardAt < 0 && inMap(x, y)) {
       mapDrag = { id: e.pointerId, x: x, y: y, px: mapPan.x, py: mapPan.y, moved: false, near: mapBox.near };
       try { cv.setPointerCapture(e.pointerId); } catch (err) {}
       return;
@@ -876,6 +1008,136 @@
     }
   });
 
+  // ------------------------------------------------------------------ the Link screen's app tour (0.56, Dual Playbook 14; Metroid Fusion Dual 0.12's)
+  // Starts by itself once a game has played calmly for 3 s with this page in view (in a room, not paused, no ending, no card up),
+  // the first time; APP TOUR in OPTIONS shows it again. Each step shows its tab, frames the part it's about in gold (recorded by
+  // mark() as the page draws it), dims the rest and says what the part does. The game keeps running: the pause menu, the ending,
+  // a card or the title hides the tour, which comes back at the same step. At the end the player's tab and scroll come back.
+  // Metroid Dual only (DUAL && !RA): in Metroid Link mark() keeps nothing and nothing of it is drawn. Seen mark: 'md.tour' (the
+  // launcher's is 'md.menuTour'; the two pages share the file:// origin). Words in the game's capitals.
+  var TOUR_OK = DUAL && !RA, TOUR_KEY = 'md.tour', TOUR_CALM = 45;
+  var tourBox = {}, tourStep = -1, tourAsked = false, tourCalm = 0, tourShown = false, tourCard = null, tourSaved = null;
+  function mark(k, x, y, w, h) { if (TOUR_OK) tourBox[k] = { x: x, y: y, w: w, h: h }; }
+  function tourSeen() { try { return !!store.getItem(TOUR_KEY); } catch (e) { return false; } }
+  function tourMark() { try { store.setItem(TOUR_KEY, '1'); } catch (e) {} }
+  function nativePaused() { return !!(Native.paused && Native.paused()); }
+  function tourCalmNow() {
+    return TOUR_OK && !!ram && !!rom && inGame && ram.mode[1] === 3 && ram.ending[0] !== 1 && !report && cardAt < 0 && !nativePaused()
+      && !(Native.visible && !Native.visible());
+  }
+  function tourLive() {
+    return TOUR_OK && tourStep >= 0 && !!ram && !!rom && inGame && ram.ending[0] !== 1 && !report && cardAt < 0 && !nativePaused();
+  }
+  function tourTick() {
+    if (!TOUR_OK) return;
+    tourCalm = tourCalmNow() ? tourCalm + 1 : 0;
+    if (tourStep < 0 && !tourAsked && tourCalm >= TOUR_CALM && !tourSeen()) { tourAsked = true; tourBegin(); }
+  }
+  function tourBegin() { tourSaved = { tab: tab, scroll: optScroll, states: statesView }; tourStep = 0; optScroll = 0; statesView = false; }
+  function tourEnd(seen) {
+    tourStep = -1;
+    if (tourSaved) { if (tabs.indexOf(tourSaved.tab) >= 0) tab = tourSaved.tab; optScroll = tourSaved.scroll; statesView = tourSaved.states; tourSaved = null; }
+    if (seen) tourMark();
+  }
+  /** [id, title, words, tab, parts] for each step, from the layout and what the page has: the first part that leaves room for the card is framed */
+  function tourSteps() {
+    var st = layout.small ? 'status' : 'map';
+    var s = [['tabs', 'THE LINK SCREEN', 'THIS SCREEN FOLLOWS THE GAME AS YOU PLAY. TAP THE TABS AT THE BOTTOM TO SWITCH. THE GAME KEEPS RUNNING DURING THE TOUR.', 'map', ['tabs']]];
+    s.push(['status', 'SAMUS', 'HER ENERGY AND TANKS, MISSILES AND GEAR, READ FROM THE GAME. EACH PIECE OF GEAR LIGHTS UP ONCE SHE HAS IT.', st, ['status', 'tab_status']]);
+    s.push(['progress', 'PROGRESS', 'KRAID, RIDLEY AND MOTHER BRAIN, THE TANKS FOUND, THE PLAY TIME AND WHICH ENDING THAT TIME WOULD GIVE.', st, ['progress', 'tab_status']]);
+    s.push(['map', 'THE MAP', 'EVERY ROOM YOU VISIT IS DRAWN AS YOU GO. SAMUS IS THE BLINKING SQUARE. TAP THE MAP FOR THE WHOLE MAP, AND DRAG THE CLOSE-UP TO LOOK AROUND.', 'map', ['map', 'tab_map']]);
+    if (opts.guide) s.push(['next', 'NEXT', 'TAP IT TO SEE WHERE TO GO NEXT AND WHICH WAY, WITH A DOTTED LINE ON THE MAP. EACH NEW STEP HIDES AGAIN. TURN GUIDE OFF IN OPTIONS TO FIND YOUR OWN WAY.', 'map', ['next', 'map']]);
+    s.push(['states', 'SAVE STATES', 'FOUR SLOTS, EACH WITH A PICTURE. TAP SAVE OR LOAD, THEN TAP IT AGAIN TO DO IT.', 'options', ['states', 'tab_options']]);
+    s.push(['options', 'OPTIONS', 'THE MAP OPTIONS, THE 3D VIEW, PAUSE GAME AND APP TOUR, WHICH SHOWS THIS TOUR AGAIN. DRAG THE LIST TO SCROLL IT.', 'options', ['maprows', 'tab_options']]);
+    if (panelOn()) s.push(['panel', 'THE PANEL', 'THE ARROW ON THE GAME\'S RIGHT EDGE SLIDES THIS PANEL IN AND OUT, AS DOES THE LINK PANEL BUTTON. BACK TO GAME SHUTS IT TOO.', 'options', ['back', 'tab_options']]);
+    return s;
+  }
+  /** Before anything is drawn: the step's tab (not saved) */
+  function tourApply() {
+    if (!tourLive()) return;
+    var st = tourSteps()[tourStep];
+    if (!st) { tourEnd(true); return; }
+    if (tabs.indexOf(st[3]) >= 0) tab = st[3];
+    if (st[3] === 'options') { optScroll = st[0] === 'panel' ? 1e6 : 0; statesView = false; }   // the panel's step: the list's end, BACK TO GAME
+  }
+  function tourGo(n) { var N = tourSteps().length; if (n < 0) tourEnd(false); else if (n >= N) tourEnd(true); else tourStep = n; }
+  function tourWrap(s, w) {                     // lines of at most w pixels (8 a letter); a longer word is cut
+    var n = Math.max(1, Math.floor(w / 8)), lines = [''];
+    String(s).split(' ').forEach(function (wd) {
+      if (wd.length > n) wd = wd.substr(0, n);
+      var t = lines[lines.length - 1];
+      if (t && (t + ' ' + wd).length > n) lines.push(wd); else lines[lines.length - 1] = t ? t + ' ' + wd : wd;
+    });
+    return lines;
+  }
+  var TOUR_LH = 10;
+  function tourH(lines, bh) { return 18 + lines.length * TOUR_LH + 4 + bh + 6; }
+  /** Where the card goes round part p (null: the middle): the bigger space above or below, else the other, else beside, the wider side first */
+  function tourPlace(p, words, bh) {
+    var cw = Math.min(W - 16, 256), lines = tourWrap(words, cw - 20), ch = tourH(lines, bh);
+    if (!p) return { x: (W - cw) >> 1, y: Math.max(2, (H - ch) >> 1), w: cw, h: ch, lines: lines, where: 'middle' };
+    var above = p.y - 4 - 2, below = H - (p.y + p.h + 4) - 2, fa = above >= ch + 2, fb = below >= ch + 2;
+    if (fa && (above >= below || !fb)) return { x: (W - cw) >> 1, y: Math.max(2, Math.min(Math.round((p.y - 4 - ch) / 2), p.y - 6 - ch)), w: cw, h: ch, lines: lines, where: 'above' };
+    if (fb) { var top = p.y + p.h + 4; return { x: (W - cw) >> 1, y: Math.max(top + 2, Math.min(top + Math.round((H - top - ch) / 2), H - 2 - ch)), w: cw, h: ch, lines: lines, where: 'below' }; }
+    var left = p.x - 6, right = W - (p.x + p.w + 4) - 2, side = right >= left ? 'right' : 'left', room = Math.min(256, (side === 'right' ? right : left) - 2);
+    if (room < 120) return null;
+    lines = tourWrap(words, room - 20); ch = tourH(lines, bh);
+    if (ch > H - 4) return null;
+    return { x: side === 'right' ? p.x + p.w + 6 : p.x - 6 - room, y: Math.max(2, Math.min(H - 2 - ch, Math.round(p.y + p.h / 2 - ch / 2))), w: room, h: ch, lines: lines, where: side };
+  }
+  function tourPart(k) {
+    var b = tourBox[k]; if (!b) return null;
+    var x0 = Math.max(3, b.x), y0 = Math.max(3, b.y), x1 = Math.min(W - 3, b.x + b.w), y1 = Math.min(H - 3, b.y + b.h);
+    return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0, key: k } : null;
+  }
+  /** Last in the draw: the dim, the frame, the catch-all, the card, its buttons */
+  function drawTour() {
+    var steps = tourSteps(), st = steps[tourStep];
+    if (!st) return;
+    var bh = Math.max(13, Math.min(ROW, 20)), part = null, card = null;
+    for (var i = 0; i < st[4].length && !card; i++) { part = tourPart(st[4][i]); if (part) card = tourPlace(part, st[2], bh); }
+    if (!card) { part = null; card = tourPlace(null, st[2], bh); }        // a part not drawn: the card in the middle
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    if (part) {
+      var hx = part.x - 3, hy = part.y - 3, hw = part.w + 6, hh = part.h + 6;
+      ctx.fillRect(0, 0, W, hy); ctx.fillRect(0, hy + hh, W, H - hy - hh); ctx.fillRect(0, hy, hx, hh); ctx.fillRect(hx + hw, hy, W - hx - hw, hh);
+      ctx.fillStyle = '#ffd23c';                                    // 2 px of gold just outside the part, inside the 3 px clamp
+      ctx.fillRect(part.x - 3, part.y - 3, part.w + 6, 2); ctx.fillRect(part.x - 3, part.y + part.h + 1, part.w + 6, 2);
+      ctx.fillRect(part.x - 3, part.y - 1, 2, part.h + 2); ctx.fillRect(part.x + part.w + 1, part.y - 1, 2, part.h + 2);
+    } else ctx.fillRect(0, 0, W, H);
+    buttons.push({ x: 0, y: 0, w: W, h: H, fn: function () {}, label: 'TOUR' });      // the catch-all, before the card's buttons
+    ctx.fillStyle = '#060a28'; ctx.fillRect(card.x, card.y, card.w, card.h);
+    ctx.fillStyle = C.blue; ctx.fillRect(card.x, card.y, card.w, 1); ctx.fillRect(card.x, card.y + card.h - 1, card.w, 1);
+    ctx.fillRect(card.x, card.y, 1, card.h); ctx.fillRect(card.x + card.w - 1, card.y, 1, card.h);
+    G.text(ctx, st[1], card.x + 10, card.y + 6, C.yellow);
+    G.textR(ctx, (tourStep + 1) + '/' + steps.length, card.x + card.w - 10, card.y + 6, C.lgrey);
+    card.lines.forEach(function (l, j) { G.text(ctx, l, card.x + 10, card.y + 18 + j * TOUR_LH, C.white); });
+    var bw = 48, by = card.y + card.h - 6 - bh, first = tourStep === 0, last = tourStep === steps.length - 1;
+    var bs = [{ x: card.x + 7, label: first ? 'SKIP' : 'BACK', fn: function () { if (first) tourEnd(true); else tourGo(tourStep - 1); } },
+              { x: card.x + card.w - 7 - bw, label: last ? 'DONE' : 'NEXT', fn: function () { tourGo(tourStep + 1); } }];
+    bs.forEach(function (b, j) {
+      ctx.fillStyle = j ? '#ffd23c' : C.blue; ctx.fillRect(b.x, by, bw, bh);
+      ctx.fillStyle = j ? '#3a2800' : C.navy; ctx.fillRect(b.x + 1, by + 1, bw - 2, bh - 2);
+      G.textC(ctx, b.label, b.x + bw / 2, by + Math.floor((bh - 7) / 2), j ? C.yellow : C.white);
+      buttons.push({ x: b.x, y: by, w: bw, h: bh, fn: b.fn, label: 'TOUR ' + b.label });
+    });
+    tourShown = true;
+    tourCard = { step: tourStep, id: st[0], title: st[1], words: st[2], lines: card.lines, tab: tab, frame: part, part: part ? part.key : null,
+                 card: { x: card.x, y: card.y, w: card.w, h: card.h }, where: card.where, buttons: bs.map(function (b) { return { x: b.x, y: by, w: bw, h: bh, label: b.label }; }) };
+  }
+  // test hooks (Dual Playbook 14 "Test hooks")
+  window._linkTour = function () { return { live: tourLive(), shown: tourShown, card: tourShown ? tourCard : null, step: tourStep, calm: tourCalm, seen: tourSeen(),
+    tab: tab, steps: tourSteps().map(function (s) { return [s[0], s[1], s[2], s[3], s[4]]; }), parts: tourBox, W: W, H: H }; };
+  window._linkTourGo = function (n) { if (n < 0) tourEnd(false); else { if (tourStep < 0) tourBegin(); tourGo(n); } draw(); };
+  window._linkTourReset = function () { try { store.removeItem(TOUR_KEY); } catch (e) {} tourAsked = false; tourCalm = 0; };
+  // tests: the page's size, its buttons, a tap in page pixels, the cards
+  window.__md = { size: function () { return [W, H]; }, layout: function () { return layout; }, tab: function () { return tab; },
+    setTab: function (t) { tab = t; draw(); }, tap: function (x, y) { tapAt(x, y); draw(); }, scroll: function (d) { optScroll = Math.max(0, optScroll + d); draw(); },
+    buttons: function () { return buttons.map(function (b) { return { x: b.x, y: b.y, w: b.w, h: b.h, label: b.label || '' }; }); },
+    cards: function () { return { report: report ? { manual: !!report.manual, saved: !!report.saved, inked: !!report.inked, date: report.date } : null,
+      closed: reportClosed, sig: sigBox, lastEnd: lastEnd, hall: hall.length, cardAt: cardAt }; },
+    sign: function () { if (sigBox) { sigPlot(sigBox.x + 10, sigBox.y + 10, sigBox.x + 40, sigBox.y + 30); draw(); } },
+    next: function () { return { tap: NEXT_TAP, shown: nextShown }; } };
   resize();
   loadRom();
   setInterval(tick, 66);

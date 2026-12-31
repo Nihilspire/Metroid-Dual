@@ -3,6 +3,7 @@ The RAM values are the ones the game really goes through (traced frame by frame 
 pixels. Needs Playwright. Exit code 1 if anything fails; 0.45's page fails every section."""
 import base64, json, os, sys
 from playwright.sync_api import sync_playwright
+SEEN = "try { localStorage.setItem('md.tour', '1'); localStorage.setItem('md.menuTour', '1'); } catch (e) {}"   # 0.56: both app tours seen (Dual Playbook 14)
 rom = open(sys.argv[1], 'rb').read(); HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(os.path.dirname(HERE), 'app', 'assets', 'link')
 NATIVE = """
@@ -22,7 +23,7 @@ def check(name, ok, got=''):
 class Page:
     def __init__(self, b, w=640, h=480):
         self.pg = b.new_page(viewport={'width': w, 'height': h}); self.err = []; self.pg.on('pageerror', lambda e: self.err.append(str(e)))
-        self.pg.add_init_script(NATIVE); self.pg.clock.install(time='2026-11-23T12:00:00'); self.pg.goto('file://' + PAGE + '/index.html')
+        self.pg.add_init_script(SEEN); self.pg.add_init_script(NATIVE); self.pg.clock.install(time='2026-11-23T12:00:00'); self.pg.goto('file://' + PAGE + '/index.html')
         self.pg.clock.pause_at('2026-11-23T12:00:05'); self.pg.evaluate(HOOK)
     def poll(self, **r):
         """one poll of the page with this RAM: the words it draws, as [text, x, y, scale]"""
@@ -90,7 +91,7 @@ with sync_playwright() as p:
         if 'PRESS START' not in t or any('ESCAPE' in x for x in t): bad.append((r, t))
     check('3 no ESCAPE, no empty status while RAM is cleared', not bad, bad[:1])
     new = dict(mode=(0, 8), gear=0, maxmis=0, health=(0x00, 0x03), area=0, age=(0, 0, 0), frame=60)
-    t = pg.words(**new); check('3 the status is up at the entrance', 'MORPH BALL' in t and not any('ESCAPE' in x for x in t), t)
+    t = pg.words(**new); check('3 the status is up at the entrance', 'NEXT' in t and ('MORPH BALL' in t or 'TAP TO SHOW' in t) and not any('ESCAPE' in x for x in t), t)   # 0.57: the step waits for a tap
     check("3 and shows the new game's TIME, not the last one's", pg.time(**new) <= 1, pg.time(**new))
     # --- 4. the map keeps its close-up through a jingle (routine 9), dying and the entrance
     for name, r in (('an item jingle or dying', dict(mode=(0, 9))), ('game over', dict(mode=(0, 4))), ("the ending's first frame", dict(mode=(0, 7))), ('the entrance', dict(mode=(0, 8)))):

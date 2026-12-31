@@ -120,7 +120,9 @@ static void gtex_565(GTex *t, int w, int h, const void *px) {
 }
 
 /* ------------------------------------------------------------------ 3D view */
-#define SNAP 0x3820
+#define SWR 0x3820                     /* 0.54: the enemy slots, the cartridge's work RAM $6AF4-$6B53 (status, frame, name table, type) */
+#define SPRV 0x3880                    /* 0.54: the scroll a frame before ($FC $FD $FF), then 1 if there was one */
+#define SNAP 0x3884
 #define SNT 0x800
 #define SPAL 0x1800
 #define SCHR 0x1820
@@ -135,6 +137,7 @@ static int fmodi(int a, int b) { int m = a % b; return m < 0 ? m + b : m; }
 
 typedef struct { const char *cam, *back; int depth, cave, light, wide; } R3DOpts;
 static uint8_t r_snap[SNAP]; static int r_have;
+static int r_fresh;                    /* a new frame since the last draw (r3d_capture; the PC tests' v_snap): its pending strings are applied once */
 static GLuint r_prog, r_vbo, r_atlas, r_cave, r_mask;
 static GLint uAlpha, transStart, transCount;
 static GLint aPos, aUv, aShade, aKind, uMvp, uTex, uCave, uBg, uEdge, uLight, uLightOn, uMode, uTint, uFog, uMask;
@@ -181,7 +184,8 @@ static const char *R_FS = FS_PREC
   "  vec4 c = texture2D(uTex, vUv);\n"
   "  if (uMode == 2) { if (c.a < 0.5) discard; gl_FragColor = vec4(c.rgb, 1.0); return; }\n"
   "  if (c.a < 0.5) { if (vKind < 0.5) c = vec4(uBg * 0.55, 1.0); else discard; }\n"
-  "  if (vKind > 4.5 && vKind < 5.5 && texture2D(uMask, vec2((vWorld.x + 0.5) / 256.0, (-vWorld.y + 0.5) / 256.0)).r > 0.5) discard;\n"
+  "  if (vKind > 4.5 && vKind < 5.5 && vWorld.x >= 0.0 && vWorld.x < 256.0 && vWorld.y <= 0.0 && vWorld.y > -240.0\n"
+  "      && texture2D(uMask, vec2((vWorld.x + 0.5) / 256.0, (-vWorld.y + 0.5) / 256.0)).r > 0.5) discard;\n"   /* past the screen (0.54): no mask */
   "  float shade = vShade;\n"
   "  shade *= mix(1.0, mix(1.15, 0.3, smoothstep(24.0, 160.0, distance(vWorld.xy, uLight))), uLightOn);\n"
   "  vec3 col = c.rgb * shade; float a = 1.0;\n"
@@ -335,13 +339,23 @@ static int r3d_init(void) {
   return 1;
 }
 
-/* Snapshot of the frame: RAM $000-$7FF | nametables $2000-$2FFF | palette | pattern tables (emu_mx held). */
+/* Every frame the core runs (the 3D view on or not, emu_mx held): the scroll, kept a frame. The game draws its enemies before it
+ * scrolls, so their sprites stand where the frame before's scroll put them (0.54). */
+static uint8_t t_cur[3], t_prev[3]; static int t_n;
+__attribute__((unused)) static void r3d_tick(void) {
+  memcpy(t_prev, t_cur, 3); t_cur[0] = (uint8_t)nes_peek(0xFC); t_cur[1] = (uint8_t)nes_peek(0xFD); t_cur[2] = (uint8_t)nes_peek(0xFF);
+  if (t_n < 2) t_n++;
+}
+/* Snapshot of the frame: RAM $000-$7FF | nametables $2000-$2FFF | palette | pattern tables | the enemy slots | the scroll a frame
+ * before (emu_mx held). */
 static void r3d_capture(void) {
   for (int i = 0; i < 0x800; i++) r_snap[i] = (uint8_t)nes_peek(i);
   for (int i = 0; i < 0x1000; i++) r_snap[SNT + i] = (uint8_t)nes_ppu_peek(0x2000 + i);
   for (int i = 0; i < 0x20; i++) r_snap[SPAL + i] = (uint8_t)nes_ppu_peek(0x3F00 + i);
   for (int i = 0; i < 0x2000; i++) r_snap[SCHR + i] = (uint8_t)nes_ppu_peek(i);
-  r_have = 1;
+  for (int i = 0; i < 0x60; i++) r_snap[SWR + i] = (uint8_t)nes_peek(0x6AF4 + i);
+  memcpy(r_snap + SPRV, t_prev, 3); r_snap[SPRV + 3] = t_n > 1;
+  r_have = 1; r_fresh = 1;
 }
 
 static void view(const uint8_t *f) {
@@ -349,6 +363,47 @@ static void view(const uint8_t *f) {
   ox = f[0xFD] + (ctrl & 1) * 256; oy = f[0xFC] + ((ctrl >> 1) & 1) * 240;
   bgBase = (ctrl & 0x10) ? 0x1000 : 0; spBase = (ctrl & 0x08) ? 0x1000 : 0;
 }
+/* Metroid's PPU strings waiting for the next vblank ($07A0: bytes used; from $07A1 an address, a control byte (bit 7 down a
+ * column, bit 6 one byte repeated, the rest the length, 0 = 64), the bytes; a 0 ends them). The scroll in RAM is already the
+ * next frame's, so the nametable is brought up to that frame too: else a strip the game has just sent shows the old room for
+ * one frame at the screen's edge (0.53). Each write also goes to the quarter of the plane that mirrors the one it names: $FA bit 3
+ * (MirrorCntrl) set is horizontal mirroring (shafts), clear vertical (corridors); it agreed with the nametables on 5,408 of 5,412
+ * frames where they show it, the rest being the frame a room change switches it (the contents can't tell when two rooms match). */
+#define R3D_HAS_PENDING 1
+static uint8_t nt_sent[64];            /* the plane's columns (0-63) the pending strings write tiles into */
+static void r3d_pending(uint8_t *f) {
+  memset(nt_sent, 0, sizeof nt_sent);
+  int h = (f[0xFA] >> 3) & 1, v = !h;
+  int i = 0x7A1, end = 0x7A1 + f[0x7A0]; if (end > 0x800) end = 0x800;
+  if (i + 2 >= end) return;
+  while (i + 2 < end && f[i] != 0) {
+    int a = (f[i] << 8) | f[i + 1], c = f[i + 2], n = (c & 63) ? (c & 63) : 64, inc = (c & 0x80) ? 32 : 1, rep = (c & 0x40) != 0;
+    i += 3;
+    for (int j = 0; j < n; j++, a += inc) {
+      int s = rep ? i : i + j; if (s >= 0x800) break;
+      if (a < 0x2000 || a >= 0x3F00) continue;
+      int o = (a - 0x2000) & 0xFFF, k = o >> 10, x = o & 0x3FF; uint8_t b = f[s];
+      f[SNT + k * 0x400 + x] = b;
+      if (v) f[SNT + (k ^ 2) * 0x400 + x] = b;
+      if (h) f[SNT + (k ^ 1) * 0x400 + x] = b;
+      if (x < 0x3C0) { nt_sent[(k & 1) * 32 + (x & 31)] = 1; if (h) nt_sent[((k ^ 1) & 1) * 32 + (x & 31)] = 1; }
+    }
+    i += rep ? 1 : n;
+  }
+}
+/* The column the screen has just scrolled onto, when the game hasn't sent it yet: its screen column (0 or the last), or -1.
+ * Moved less than a column since the last frame, a column that wasn't on screen then and that no pending string writes still
+ * holds the old room: the game sends it a frame late when a scroll starts at a room's edge (a door, leaving the start). */
+static int e_prevOx = -99999;
+static int edge_unsent(void) {
+  if (e_prevOx == -99999) return -1;
+  int p = e_prevOx, dx = ((ox - p + 256) % 512 + 512) % 512 - 256, cols = r_fdiv(ox + 255, 8) - r_fdiv(ox, 8) + 1;
+  if (dx == 0 || dx >= 8 || dx <= -8) return -1;
+  if (dx > 0 && r_fdiv(p + dx + 255, 8) > r_fdiv(p + 255, 8)) return nt_sent[(r_fdiv(ox + 255, 8) % 64 + 64) % 64] ? -1 : cols - 1;
+  if (dx < 0 && r_fdiv(p + dx, 8) < r_fdiv(p, 8)) return nt_sent[(r_fdiv(ox, 8) % 64 + 64) % 64] ? -1 : 0;
+  return -1;
+}
+static int e_staleC = -1;
 static void ntTile(const uint8_t *f, int wx, int wy) {
   wx = ((wx % 512) + 512) % 512; wy = ((wy % 480) + 480) % 480;
   int tbl = (wx >= 256 ? 1 : 0) + (wy >= 240 ? 2 : 0), x = (wx % 256) >> 3, y = (wy % 240) >> 3;
@@ -461,12 +516,181 @@ static void sphere(float cx, float cy, int set, const int *t4, float x0, float y
   }
 }
 #include "rooms3d.c"
+/* ---- Enemies past the screen (0.54). The game draws an enemy only once all of it is on its screen (IsObjectVisible, bank 7 $DFDF),
+ * and one waiting to come on (status 1 or 2, not drawn yet) stands still until then, so with FILL SCREEN enemies popped in at the old
+ * screen's edge. Each enemy slot the game didn't draw this frame ($0405 bit 1 clear) is drawn here instead, from its RAM and the
+ * ROM's frame data (the game's own sprite drawer, redone), where it stands in the room, once some of it is past the screen (then
+ * until the game draws it). A waiting enemy has no frame yet: the first of its animation is used. Its place: its name table is the screen's, or the other one,
+ * which is to the right (below in a shaft) mid-scroll; with the screen square on a room, on the side a room was just loaded on (the
+ * map position moved), else the side the screen came from, kept; with nothing to go on, the side whose room the other name table
+ * holds. Moved on by how far the screen scrolled since the game drew its enemies (the frame before's scroll). One that leaves its
+ * slot past the screen is drawn 2 more frames (pipe bugs blink in and out every other frame). Same as Renderer3D.java. */
+#define R3D_HAS_ENEMIES 1
+typedef struct { int n, ours, hold, show, game; short x[48], y[48]; uint8_t t[48], a[48]; } EnSlot;   /* game: the game drew it */
+static EnSlot en_s[6], en_tmp;
+/* 0.55: power-ups and door bubbles the same way. 0-3: the doors in object slots $80-$B0, 4-5: the two power-up items ($0748, $0750) */
+#define R3D_HAS_OBJECTS 1
+static EnSlot ob_s[6];
+static int en_sdHas, en_sdVert, en_sdS, en_sdCur, en_sdMp, en_side, en_lastU = -99999, en_lastVert;
+static void en_forget(void) { memset(en_s, 0, sizeof en_s); memset(ob_s, 0, sizeof ob_s); en_sdHas = 0; en_side = 0; en_lastU = -99999; }
+static int en_rb(int bank, int a) { size_t o = 16 + (size_t)(a >= 0xC000 ? 7 : bank) * 0x4000 + (a & 0x3FFF); return rom && o < rom_len ? rom[o] : 0xFF; }
+static int en_rw(int bank, int a) { return en_rb(bank, a) | en_rb(bank, a + 1) << 8; }
+static int en_sb(int v) { return v > 127 ? v - 256 : v; }
+/* ObjectCntrl as the game sets it for the slot (a frozen or a dropped item's palette; FrameCount moves on after the enemies are drawn) */
+static int en_oc(const uint8_t *f, int x) {
+  int fc = (f[0x2D] - 1) & 0xFF, st = f[SWR + x], oc = 0;
+  if (st == 4) { oc = 0xA1; if (f[0x40D + x] < 0x0B && (fc & 2)) oc = (oc << 1) & 0xFF; }
+  else if (st == 5) oc = 0xA0 | ((fc & 2) >> 1);
+  if ((f[0x40F + x] & 0x80) && !(oc & 0x80)) oc = 0xA3;
+  return oc;
+}
+/* a waiting enemy's first frame: the start of its animation, as the game will pick it */
+static int en_predict(const uint8_t *f, int bank, int x) {
+  int fl = f[0x405 + x], bit = (fl & 0x80) ? (fl >> 2) & 1 : fl & 1, y = ((f[SWR + x + 0x0E] << 1) | bit) & 0xFF;
+  return en_rb(bank, (f[0x47] | f[0x48] << 8) + en_rb(bank, 0x963B + y));
+}
+/* the frame at fp's sprites into E (DrawSpriteObject, bank 7 $DF19), placed from the table at places, with the thing at ry, rx on
+ * screen; enemy: placement 1 is nothing (the enemy drawer's rule) */
+static int en_sprites(int bank, int fp, int places, int enemy, int oc, int ry, int rx, EnSlot *E) {
+  E->n = 0;
+  int C = en_rb(bank, fp), a05 = ((C >> 4) & 3) | (C & 0xC0) | 0x20, c04 = C ^ ((oc & 0x10) << 2);
+  if (oc & 0x80) a05 = (C & 0xC0) | (oc & 0x7F);
+  int pi = 2 * (C & 15); if (enemy && pi == 2) return 0;
+  int pp = en_rw(bank, places + pi), i = 3, p = 0, dy = 0, dx = 0;
+  for (int g = 0; g < 96; g++) {
+    int t = en_rb(bank, fp + i);
+    if (t < 0xFC) {
+      int py = en_rb(bank, pp + p), px = en_rb(bank, pp + p + 1);
+      if ((py & 0xF0) == 0x80 || (px & 0xF0) == 0x80) { E->n = 0; return 0; }
+      int ddy = (c04 & 0x80) ? -en_sb(py) - 8 : en_sb(py), ddx = (c04 & 0x40) ? -en_sb(px) - 8 : en_sb(px);
+      if (E->n < 48) { E->y[E->n] = (short)(ry + dy + ddy); E->x[E->n] = (short)(rx + dx + ddx); E->t[E->n] = (uint8_t)t; E->a[E->n] = (uint8_t)(a05 ^ ((oc << 2) & 0x40)); E->n++; }
+      p += 2; i++;
+    } else if (t == 0xFC) { dy += en_sb(en_rb(bank, fp + i + 1)); dx += en_sb(en_rb(bank, fp + i + 2)); i += 3; }
+    else if (t == 0xFD) { int nb = en_rb(bank, fp + i + 1); a05 = (oc & 0x80) ? (nb & 0xC0) | (oc & 0x7F) : nb; i += 2; }
+    else if (t == 0xFE) { p += 2; i++; }
+    else break;
+  }
+  return E->n > 0;
+}
+/* an enemy's frame fr into E, with the enemy at ry, rx on screen; 0: nothing to draw (or an explosion) */
+static int en_decode(const uint8_t *f, int bank, int fr, int oc, int ry, int rx, EnSlot *E) {
+  E->n = 0;
+  if (fr == 0xF7) return 0;
+  int tbl = (fr & 0x80) ? f[0x43] | f[0x44] << 8 : f[0x41] | f[0x42] << 8;
+  return en_sprites(bank, en_rw(bank, tbl + ((fr * 2) & 0xFF)), f[0x45] | f[0x46] << 8, 1, oc, ry, rx, E);
+}
+/* an object's frame (DrawFrame, bank 7 $DE4A: FramePtrTable $860B and PlacePtrTable $86DF, the same in every area bank); *r9: the
+ * radius IsObjectVisible tests */
+static int ob_decode(int bank, int fr, int oc, int ry, int rx, EnSlot *E, int *r9) {
+  E->n = 0; *r9 = 0;
+  if (fr == 0xF7) return 0;
+  int fp = en_rw(bank, 0x860B + ((fr * 2) & 0xFF)); *r9 = en_rb(bank, fp + 2);
+  return en_sprites(bank, fp, 0x86DF, 0, oc, ry, rx, E);
+}
+/* IsObjectVisible (bank 7 $DFDF) with this frame's scroll: the game draws a thing only while this holds */
+static int ob_gvis(const uint8_t *f, int Y, int X, int nt, int r9) {
+  int SY = f[0xFC], SX = f[0xFD], other = (nt ^ f[0xFF]) & 1, y10 = (Y - SY) & 0xFF, x0E = (X - SX) & 0xFF;
+  if (f[0x49] & 2) return other ? X < SX && r9 + x0E < 256 : X >= SX && r9 < x0E;
+  if (other) return Y < SY && ((r9 + ((y10 - 16) & 0xFF)) & 0xFF) < 0xF0;
+  return Y >= SY && r9 < y10;
+}
+static int en_inside(const EnSlot *E) {
+  for (int k = 0; k < E->n; k++) if (E->x[k] < 0 || E->x[k] + 8 > 256 || E->y[k] < 0 || E->y[k] + 8 > 240) return 0;
+  return 1;
+}
+/* with nothing else to go on: the side whose room the other name table holds (at least half its tiles), else 0 */
+static int en_fit_side(const uint8_t *f, int vert) {
+  if (!w_pl.has) return 0;
+  int cur = f[0xFF] & 1, tbl = vert ? (cur ^ 1) * 2 : cur ^ 1, best = 480, side = 0;
+  for (int s = -1; s <= 1; s += 2) {
+    W3Room *R = w_cell(w_pl.a, w_pl.x + (vert ? 0 : s), w_pl.y + (vert ? s : 0)); if (!R) continue;
+    int hit = 0; for (int k = 0; k < 960; k++) hit += R->t[k] == f[SNT + tbl * 0x400 + k];
+    if (hit > best) { best = hit; side = s; }
+  }
+  return side;
+}
+/* once a frame (a fresh snapshot); placed: the place on the map was found this frame */
+static void en_update(const uint8_t *f, int placed) {
+  int area = f[0x74] & 15;
+  if (f[0x1D] != 0 || f[0x1E] != 3 || area > 4 || !rom) { en_forget(); return; }
+  static const int BANK[5] = { 1, 2, 4, 3, 5 };
+  int bank = BANK[area], vert = (f[0xFA] >> 3) & 1, ring = vert ? 480 : 512, SY = f[0xFC], SX = f[0xFD], cur = f[0xFF] & 1;
+  int S = vert ? SY : SX, mp = vert ? f[0x4F] : f[0x50];
+  if (en_sdHas && en_sdVert != vert) { en_side = 0; en_sdHas = 0; }
+  if (S) en_side = 1;
+  else if (en_sdHas) {
+    if (mp != en_sdMp) en_side = ((mp - en_sdMp) & 31) < 16 ? 1 : -1;
+    else if (en_sdS) en_side = en_sdCur != cur ? -1 : 1;
+  }
+  en_sdHas = 1; en_sdVert = vert; en_sdS = S; en_sdCur = cur; en_sdMp = mp;
+  if (!en_side && placed) en_side = en_fit_side(f, vert);
+  int nowO = vert ? SY + cur * 240 : SX + cur * 256, pc = f[SPRV + 2] & 1;
+  int useO = f[SPRV + 3] ? (vert ? f[SPRV] + pc * 240 : f[SPRV + 1] + pc * 256) : nowO;
+  int delta = fmodi(nowO - useO + ring / 2, ring) - ring / 2, keep = en_lastU != -99999 && en_lastVert == vert;
+  int shift = keep ? fmodi(useO - en_lastU + ring / 2, ring) - ring / 2 : 0;
+  en_lastU = useO; en_lastVert = vert;
+  for (int x = 0x50; x >= 0; x -= 0x10) {
+    EnSlot *E = &en_s[x >> 4]; int st = f[SWR + x], fr = f[SWR + x + 3], was = E->show || E->game;
+    E->show = 0; E->game = 0;
+    if (st && fr != 0xF7 && (f[0x405 + x] & 2)) { E->n = 0; E->ours = 0; E->hold = 0; E->game = 1; continue; }     /* the game drew it */
+    if (st && fr != 0xF7) {
+      int ry = f[0x400 + x] - SY, rx = f[0x401 + x] - SX, other = (f[SWR + x + 7] ^ cur) & 1, sd = en_side ? en_side : 1;
+      if (vert) { if (other) ry += SY ? 240 : 240 * sd; ry += delta; }
+      else { if (other) rx += SX ? 256 : 256 * sd; rx += delta; }
+      if (en_decode(f, bank, st == 1 ? en_predict(f, bank, x) : fr, en_oc(f, x), ry, rx, &en_tmp)) {
+        /* all on the screen: the game's to draw, but one shown the frame before (here or by the game) goes on being drawn here: the
+         * game draws an enemy only while its whole hit box is on screen, a little wider than its picture */
+        *E = en_tmp; E->ours = 1; E->hold = 0; E->game = 0; E->show = was || !en_inside(E); continue;
+      }
+    }
+    if (E->ours && !st && !en_inside(E)) E->hold = 2;
+    E->ours = 0;
+    if (E->hold > 0 && keep) {
+      for (int k = 0; k < E->n; k++) { if (vert) E->y[k] = (short)(E->y[k] - shift); else E->x[k] = (short)(E->x[k] - shift); }
+      E->hold--; E->show = 1;
+    } else { E->hold = 0; E->n = 0; }
+  }
+  /* Doors and power-ups (0.55), the same way, but the game draws them after Samus scrolls the screen, so with this frame's scroll.
+   * A door's own ObjectOnScreen ($030B) says whether the game drew it; an item's is worked out (IsObjectVisible, and the game draws
+   * an item only where its room tile is clear, $A0 up). Doors are behind the background, as the game has them: past the screen
+   * nothing hides them (on the NES screen the background hides almost none of a bubble). Nothing is held once it's gone. */
+  for (int i = 0; i < 6; i++) {
+    EnSlot *E = &ob_s[i]; int was = E->show || E->game, here = 0, game = 0, Y = 0, X = 0, nt = 0, fr = 0, oc = 0, orb = -1, r9;
+    E->show = 0; E->game = 0; E->hold = 0;
+    if (i < 4) {
+      int x = 0x80 + i * 16, t = f[0x307 + x];
+      if (f[0x300 + x] && f[0x303 + x] != 0xF7) {
+        here = 1; game = f[0x30B + x] != 0; Y = f[0x30D + x]; X = f[0x30E + x]; nt = f[0x30C + x]; fr = f[0x303 + x];
+        oc = 0xA0 | (t == 3 ? 1 : t) | ((x & 0x10) ^ 0x10);          /* its colour, and the right-hand ones mirrored (bank 1 $8BB1) */
+      }
+    } else {
+      int j = (i - 4) * 8, ty = f[0x748 + j];
+      Y = f[0x749 + j]; X = f[0x74A + j]; nt = f[0x74B + j];
+      if (ty != 0xFF && f[SNT + (vert ? (nt & 1) * 2 : nt & 1) * 0x400 + (Y >> 3) * 32 + (X >> 3)] >= 0xA0) {
+        here = 1; fr = (ty & 15) | 0x50; oc = 0x80 | ((((f[0x2D] - 1) & 0xFF) >> 1) & 3);   /* UpdateItems, bank 7 $DB37 */
+        orb = ty == 7 ? 1 : (ty == 6 || ty == 2) ? 0 : -1;                                 /* a beam's orb: its second sprite's own palette */
+      }
+    }
+    if (here && game) { E->n = 0; E->ours = 0; E->game = 1; continue; }
+    if (here) {
+      int ry = Y - SY, rx = X - SX, other = (nt ^ cur) & 1, sd = en_side ? en_side : 1;
+      if (vert) { if (other) ry += SY ? 240 : 240 * sd; } else { if (other) rx += SX ? 256 : 256 * sd; }
+      if (ob_decode(bank, fr, oc, ry, rx, &en_tmp, &r9)) {
+        if (i >= 4 && ob_gvis(f, Y, X, nt, r9)) { E->n = 0; E->ours = 0; E->game = 1; continue; }
+        if (orb >= 0 && en_tmp.n > 1) en_tmp.a[1] = (uint8_t)orb;
+        *E = en_tmp; E->ours = 1; E->hold = 0; E->game = 0; E->show = was || !en_inside(E); continue;
+      }
+    }
+    E->ours = 0; E->n = 0;
+  }
+}
 /* The cells drawn: a grid of tiles round the screen, one cell of border to look at neighbours. */
 #define GC 164
 #define GR 132
 enum { K_SOLID = 1, K_FULL = 2, K_LIQUID = 4, K_PASS = 8, K_BALL = 16 };
 static uint8_t g_t[GR][GC], g_p[GR][GC], g_k[GR][GC];
 static int g_lo[GR], g_hi[GR];         /* the columns of each row the camera can see (FILL SCREEN) */
+static int g_r0, g_c0;                 /* the grid's first row and column, as the last frame had them (the PC tests read them) */
 /* The stretch of x the camera can see along the line y,z (0: none of it). Every edge of the picture is one a*x+b >= 0. */
 static int lineSeen(const float *m, float y, float z, int updown, float *lo, float *hi) {
   float w0 = m[3], w1 = m[7] * y + m[11] * z + m[15]; *lo = -1e6f; *hi = 1e6f;
@@ -530,10 +754,16 @@ static void buildScene(const uint8_t *f, const R3DOpts *op, const float *mvp, fl
     }
   } else for (int r = r0; r < r1; r++) { g_lo[r - r0] = c0; g_hi[r - r0] = c1; }
   int u0c = ((ox & 255) >> 3), v0r = r_fdiv(oy % 240 + 8, 8);          /* the cell at r 0, c 0, counted from the place's corner */
+  g_r0 = r0; g_c0 = c0;
 #define G(A, r, c) A[(r) - r0 + 1][(c) - c0 + 1]
   for (int r = r0 - 1; r <= r1; r++) for (int c = c0 - 1; c <= c1; c++) {
     int on = r >= 0 && r < rows && c >= 0 && c < cols;
-    if (on || !fill) ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8); else w_tile(u0c + c, v0r + r);
+    if (on && fill && c == e_staleC) w_tile(u0c + c, v0r + r);               /* a column the game hasn't sent yet: the room's own */
+    else if (on || !fill) ntTile(f, (tx0 + c) * 8, (ty0 + r) * 8); else w_tile(u0c + c, v0r + r);
+    if (on && fill && (r == 0 || r == rows - 1 || c == 0 || c == cols - 1)) {   /* the screen's edge: the game sends a new strip's */
+      int t0 = ntT, p0 = ntP; w_tile(u0c + c, v0r + r);                        /* colours a frame or two after its tiles, so where */
+      ntP = ntT == t0 ? ntP : p0; ntT = t0;                                       /* the tile is the room's own, the room's colour (0.53) */
+    }
     int t = ntT, k = 0;
     if (!on && !fill) k = 0;                                             /* the picture ends here: its edge blocks get a side of their own */
     else if (liquid[t]) k = K_LIQUID;
@@ -661,6 +891,20 @@ static void buildScene(const uint8_t *f, const R3DOpts *op, const float *mvp, fl
     hasLight = lightMiss < 45;
     lightAmt += ((hasLight ? 1.0f : 0.0f) - lightAmt) * 0.08f;
   }
+  /* enemies, doors and power-ups past the screen, under the game's own sprites, in OAM's order: items under doors (door $B0 on top)
+   * under enemies (slot $50 on top) */
+  static const int ORD[12] = { 11, 10, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5 };
+  if (fill) for (int j = 0; j < 12; j++) {
+    const EnSlot *E = ORD[j] < 6 ? &en_s[ORD[j]] : &ob_s[ORD[j] - 6];
+    if (!E->show) continue;
+    for (int k = E->n - 1; k >= 0; k--) {
+      int at = E->a[k];
+      uvRect(4 + (at & 3), E->t[k]);
+      float ua = (at & 0x40) ? u1_ : u0_, ub = (at & 0x40) ? u0_ : u1_, va = (at & 0x80) ? v1_ : v0_, vb = (at & 0x80) ? v0_ : v1_;
+      float X0 = E->x[k], X1 = X0 + 8, Y0 = -E->y[k], Y1 = Y0 - 8;
+      quad(X0, Y1, 0, X1, Y1, 0, X1, Y0, 0, X0, Y0, 0, ua, vb, ub, vb, ub, va, ua, va, 1, (at & 0x20) ? 5 : 2);
+    }
+  }
   for (int s = 63; s >= 0; s--) {
     int o = 0x200 + s * 4, y = f[o] + 1, t = f[o + 1], at = f[o + 2], x = f[o + 3];
     if (y >= 240 || isHud(y, t, x) || slab[s]) continue;
@@ -697,10 +941,14 @@ static void cam_preset(const char *n, float *p) {
 /* Draws the 3D view into the current W x H viewport. */
 static void r3d_draw(const R3DOpts *op, int W, int H) {
   if (!r_have) return;
+  if (r_fresh) r3d_pending(r_snap);
   const uint8_t *f = r_snap;
   view(f); buildAtlas(f); follow_scroll();
+  int fresh = r_fresh;
+  if (r_fresh) { e_staleC = edge_unsent(); e_prevOx = ox; r_fresh = 0; }
   if (rom != w_rom || rom_len != w_len) w_load(rom, rom_len);
   r_fill = op->wide && w_place(f);
+  if (fresh) en_update(f, r_fill);
   float pr[3]; cam_preset(op->cam, pr);
   pitch_ += (pr[0] - pitch_) * 0.12f; yaw_ += (pr[1] - yaw_) * 0.12f; zoom_ += (pr[2] - zoom_) * 0.12f;
   uint32_t bgc = rgbi(f[SPAL]);

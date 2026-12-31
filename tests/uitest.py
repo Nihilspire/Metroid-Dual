@@ -1,9 +1,10 @@
 """UI checks for what 0.48 changed: python3 tests/uitest.py ROM.nes [tree, default this one]
-Menus: button prompts (none on touch or Linux), a help line for every row, rows at least 48 CSS px apart once touched, the OK/BACK
-swap, UNDO LOAD, readable palette names, one name for BORDERS. Link page: option rows and tabs at least 48 CSS px, GAME OVER and
+Menus (0.58's pages): button prompts (none on touch or Linux), a message for every row, rows at least 48 CSS px apart once touched, the
+OK/BACK swap, UNDO LOAD, readable palette names, one name for BORDERS. Link page: option rows and tabs at least 48 CSS px, GAME OVER and
 PASSWORD instead of TITLE SCREEN. Reads the words the pages draw (NesGfx.text), not pixels. Needs Playwright. Exit code 1 on a failure."""
 import base64, json, os, sys
 from playwright.sync_api import sync_playwright
+SEEN = "try { localStorage.setItem('md.tour', '1'); localStorage.setItem('md.menuTour', '1'); } catch (e) {}"   # 0.56: both app tours seen (Dual Playbook 14)
 rom = open(sys.argv[1], 'rb').read(); ROOT = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 failed = []
 def check(name, ok, got=''):
@@ -20,61 +21,55 @@ def host(settings, linux=False, undo=False):
 window.Host = { info: function () { return JSON.stringify({ version: '0.48', mode: 'pause', linux: %s, undo: %s, rom: { present: true, ok: true, crc: '70080810' }, auto: true,
     settings: S, screens: { how: 'external', size: '1920x1080', model: 'Retroid Pocket' }, linkShown: true, slots: [{ n: 1, time: Date.now() }, { n: 2, time: 0 }, { n: 3, time: 0 }, { n: 4, time: 0 }] }); },
   font: function () { return '%s'; }, thumb: function () { return ''; }, set: function (k, v) { SETS.push(k + '=' + v); S[k] = v === 'true' ? true : v === 'false' ? false : v; },
-  binds: function () { return JSON.stringify([{ name: 'UP', keys: ['DPAD UP'] }, { name: 'A', keys: ['B'] }]); }, rebind: function () {}, cancelRebind: function () {},
+  binds: function () { return JSON.stringify([{ name: 'UP', keys: ['D-PAD UP'] }, { name: 'A', keys: ['B'] }]); }, rebind: function () {}, cancelRebind: function () {},
   resume: function () { SETS.push('resume'); }, start: function () {}, save: function () { return true; }, load: function () { return true; }, undoLoad: function () { SETS.push('undo'); return true; },
   dev: function () { return ''; }, quit: function () {}, reset: function () {}, showLink: function () {} };""" % (json.dumps(s), 'true' if linux else 'false', 'true' if undo else 'false',
     base64.b64encode(rom[0x1B4D0:0x1B4D0 + 0x400]).decode())
 
-PAGES = ['DISPLAY', 'SCREENS', '3D VIEW', 'CONTROLS', 'SOUND', 'GAMEPLAY', 'SYSTEM']
+PAGES = [['PICTURE'], ['PICTURE', 'TWO-SCREEN OPTIONS'], ['PICTURE', '3D VIEW'], ['GAMEPLAY'], ['LINK PANEL'], ['TOUCH PAD'], ['CONTROLLER BUTTONS']]
 def menu_checks(b):
     for name, w, h, dpr in (('Retroid top', 832, 468, 2.3), ('Retroid bottom', 640, 480, 2), ('phone portrait', 412, 915, 2.6)):
         pg = b.new_page(viewport={'width': w, 'height': h}, device_scale_factor=dpr); err = []; pg.on('pageerror', lambda e: err.append(str(e)))
-        pg.add_init_script(host({}, undo=True)); pg.goto('file://' + ROOT + '/app/assets/menu/index.html'); pg.wait_for_timeout(300); pg.evaluate(HOOK)
+        pg.add_init_script(SEEN); pg.add_init_script(host({}, undo=True)); pg.goto('file://' + ROOT + '/app/assets/menu/index.html'); pg.wait_for_timeout(300); pg.evaluate(HOOK)
         H = pg.evaluate('document.getElementById("c").height'); sc = h / H
         def words(keys=()):
             for k in keys: pg.evaluate("pad('%s')" % k)
             pg.evaluate('window.__t = []; window.refresh()'); return pg.evaluate('window.__t')
-        def selected(t):
-            sel = sorted([x for x in t if x[0] == '>' and x[3] == 'text'], key=lambda x: x[1])[:1]     # the cursor: the leftmost '>' (a value's '>' sits on the right)
-            if not sel: return None
-            return next((x[0] for x in t if abs(x[2] - sel[0][2]) < 1 and x[0] != '>' and x[3] in ('text', 'textC')), None)
-        def choose(label):                                    # down until the cursor is on it, then OK
-            for i in range(20):
-                t = words()
-                if selected(t) == label: words(['ok']); return True
+        def rows(): return pg.evaluate('window._menuRows()')
+        def choose(label):                                    # down until it's picked, then OK
+            for i in range(30):
+                if rows()['label'] == label: words(['ok']); return True
                 words(['down'])
             return False
         t = words(); ws = [x[0] for x in t]
-        check('%s: pause has UNDO LOAD after a load' % name, 'UNDO LOAD' in ws, ws)
         check('%s: button prompts on the pause menu' % name, 'A:OK  B:BACK' in ws, [x for x in ws if ':' in x])
+        choose('SAVE STATES'); ws = [x[0] for x in words()]
+        check('%s: SAVE STATES has UNDO LOAD after a load' % name, 'UNDO LOAD' in ws, ws)
         nohelp = []; allwords = set(ws)
-        for page in PAGES:
-            pg.evaluate("window.show('pause')"); words(['down'] * 3 + ['ok'] + ['down'] * PAGES.index(page) + ['ok'])   # pause: RESUME, SAVE STATES, UNDO LOAD, SETTINGS
-            for i in range(16):                               # every row: its help line, then the next
-                t = words() if i == 0 else words(['down']); ws = [x[0] for x in t]; allwords |= set(ws)
-                low = [x[0] for x in t if x[2] > H - 40 and x[3] == 'textC' and not x[0].startswith(('A:OK', 'B:OK')) and not x[0].startswith('V0')]
-                label = selected(t)
-                if label and label != 'BACK' and not low: nohelp.append((page, label, [(x[0], x[2], x[3]) for x in t if x[2] > H - 60][:6]))
-            pg.evaluate("window.show('pause')")
-        check('%s: every row has a help line' % name, not nohelp, nohelp)
-        check('%s: one name for borders' % name, not ({'16:9 BORDERS', '3D BORDERS'} & allwords), sorted(allwords & {'16:9 BORDERS', '3D BORDERS'}))
+        for path in PAGES:
+            pg.evaluate("window.show('pause')"); choose('SETTINGS'); got = all(choose(l) for l in path)
+            if not got: nohelp.append((path, 'not found')); continue
+            for i in range(len(rows()['rows'])):              # every row: its message, whole, then the next
+                t = words() if i == 0 else words(['down']); ws = [x[0] for x in t]; allwords |= set(ws); r = rows()
+                if r['label'] != 'BACK' and (not r['help'] or r['help'] not in ' '.join(x[0] for x in t if x[3] == 'textC')): nohelp.append((path, r['label'], r['help']))
+        check('%s: every row says what it does' % name, not nohelp, nohelp)
+        check('%s: one name for borders' % name, not any('16:9 BORDERS' in x or '3D BORDERS' in x for x in allwords), sorted(x for x in allwords if 'BORDERS' in x))
         check('%s: readable palette name' % name, any('FBX COMPOSITE' in x for x in allwords), sorted(x for x in allwords if 'FBX' in x or 'COMPOSITE' in x))
         check('%s: OK/BACK swap row' % name, 'SWAP OK/BACK' in allwords)
-        check('%s: device line under SYSTEM' % name, any('1920' in x for x in allwords))
-        check('%s: arrows on a value that steps' % name, any(x.startswith('< ') and x.endswith(' >') for x in allwords), [x for x in allwords if '<' in x])
+        check('%s: device line on TWO SCREENS' % name, any('1920' in x for x in allwords))
+        pg.evaluate("window.show('pause')"); choose('SETTINGS'); choose('PICTURE'); t = words(); r = rows(); b0 = next(x for x in r['buttons'] if x[0] == r['sel'])
+        arrows = sorted((x[0], x[1]) for x in t if x[0] in ('<', '>') and b0[2] <= x[2] < b0[2] + b0[4])
+        check('%s: arrows at both ends of a setting that steps' % name, [a[0] for a in arrows] == ['<', '>'] and arrows[0][1] < b0[1] + 8 and arrows[1][1] > b0[1] + b0[3] - 16, (arrows, b0))
         # touch: no prompts, rows 48 CSS px apart
-        pg.evaluate("window.show('pause')"); words(['down'] * 3 + ['ok', 'down', 'down', 'ok'])
-        pg.mouse.click(5, 5); pg.wait_for_timeout(100)   # a tap in an empty corner (a mouse here; the page sees pointerType)
-        pg.evaluate("""(function(){ var c = document.getElementById('c'); c.dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', clientX: 2, clientY: 2, bubbles: true })); })()""")
-        t = words(); lx = min(x[1] for x in t if x[0] == '>' and x[3] == 'text') + 8; ys = sorted({x[2] for x in t if x[3] == 'text' and x[1] == lx})     # the labels' column
-        gaps = [b2 - a2 for a2, b2 in zip(ys, ys[1:])]
+        pg.evaluate("""(function(){ var c = document.getElementById('c'); ['pointerdown', 'pointerup'].forEach(function (k) { c.dispatchEvent(new PointerEvent(k, { pointerType: 'touch', clientX: 2, clientY: 2, bubbles: true })); }); })()""")
+        t = words(); ys = sorted({x[2] for x in rows()['buttons']}); gaps = [b2 - a2 for a2, b2 in zip(ys, ys[1:])]
         check('%s: touched, rows 48 CSS px apart or more' % name, gaps and min(gaps) * sc >= 47.5, [round(g * sc, 1) for g in gaps])
-        check('%s: touched, no button prompts' % name, not any('OK' in x[0] and ':' in x[0] for x in t), [x[0] for x in t if ':' in x[0]])
+        check('%s: touched, no button prompts' % name, not any(x[0].startswith('A:OK') for x in t), [x[0] for x in t if ':' in x[0]])
         check('%s: no page errors' % name, not err, err[:2]); pg.close()
     # swapped buttons, and Linux (no prompts there: its buttons differ)
-    pg = b.new_page(viewport={'width': 640, 'height': 480}); pg.add_init_script(host({'swapOk': True})); pg.goto('file://' + ROOT + '/app/assets/menu/index.html'); pg.wait_for_timeout(300); pg.evaluate(HOOK)
+    pg = b.new_page(viewport={'width': 640, 'height': 480}); pg.add_init_script(SEEN); pg.add_init_script(host({'swapOk': True})); pg.goto('file://' + ROOT + '/app/assets/menu/index.html'); pg.wait_for_timeout(300); pg.evaluate(HOOK)
     pg.evaluate('window.__t = []; window.refresh()'); ws = [x[0] for x in pg.evaluate('window.__t')]; check('swapped: B:OK  A:BACK', 'B:OK  A:BACK' in ws, [x for x in ws if ':' in x]); pg.close()
-    pg = b.new_page(viewport={'width': 640, 'height': 480}); pg.add_init_script(host({}, linux=True)); pg.goto('file://' + ROOT + '/app/assets/menu/index.html'); pg.wait_for_timeout(300); pg.evaluate(HOOK)
+    pg = b.new_page(viewport={'width': 640, 'height': 480}); pg.add_init_script(SEEN); pg.add_init_script(host({}, linux=True)); pg.goto('file://' + ROOT + '/app/assets/menu/index.html'); pg.wait_for_timeout(300); pg.evaluate(HOOK)
     pg.evaluate('window.__t = []; window.refresh()'); ws = [x[0] for x in pg.evaluate('window.__t')]; check('Linux: no prompts, no swap row', not any(':OK' in x for x in ws), ws); pg.close()
 
 NATIVE = """
@@ -88,7 +83,7 @@ window.__r = {}; window.Native = { dual: function () { return true; }, version: 
 def link_checks(b):
     for name, w, h in (('Retroid bottom', 640, 480), ('phone portrait', 412, 915), ('phone landscape', 915, 412)):
         pg = b.new_page(viewport={'width': w, 'height': h}); err = []; pg.on('pageerror', lambda e: err.append(str(e)))
-        pg.add_init_script(NATIVE); pg.goto('file://' + ROOT + '/app/assets/link/index.html'); pg.wait_for_timeout(500); pg.evaluate(HOOK)
+        pg.add_init_script(SEEN); pg.add_init_script(NATIVE); pg.goto('file://' + ROOT + '/app/assets/link/index.html'); pg.wait_for_timeout(500); pg.evaluate(HOOK)
         H = pg.evaluate('document.getElementById("c").height'); sc = h / H
         def poll(mode, extra=None):
             r = {0x1D: mode[0], 0x1E: mode[1], 0x1F: mode[2] if len(mode) > 2 else 0, 0x74: 0x10, 0x6877: 6, 0x106: 0x99, 0x107: 0x69, 0x10B: 0xFF, 0x50: 3, 0x4F: 14}

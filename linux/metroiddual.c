@@ -1112,7 +1112,7 @@ int main(int argc, char **argv) {
         unsigned turbo = ((frame >> 1) & 1) ? (((special_bits & 1) ? 1u : 0) | ((special_bits & 2) ? 1u << 8 : 0)) : 0;
         unsigned bits = key_bits | axis_bits | turbo;
         if ((bits & 0x30) == 0x30) bits &= ~0x20u; if ((bits & 0xC0) == 0xC0) bits &= ~0x80u;
-        nes_set_pad(bits); nes_run();
+        nes_set_pad(bits); nes_run(); r3d_tick();
         if (code_energy || code_missiles) apply_codes();
         frame++;
         int n = nes_audio(samples, 8192);

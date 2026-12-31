@@ -145,16 +145,19 @@ static int w_place(const uint8_t *f) {
   int a = f[0x74] & 15, mx = f[0x50] & 31, my = f[0x4F] & 31, bx = -99, by = 0;
   if (f[0x1D] != 0 || a > 4 || !w_ready) { w_fa = -1; return 0; }
   for (int r = 0; r < 30; r++) for (int k = 0; k < 32; k++) { ntTile(f, (ox & ~7) + k * 8, (oy & ~7) + r * 8); w_win[r * 32 + k] = (uint8_t)ntT; }
+  int fh = -1;
   if (w_fa == a) {                               /* followed by the scroll (the four-screen plane turns over at some doors) */
     static const int AX[5] = { 0, 0, 0, 256, -256 }, AY[5] = { 0, 240, -240, 0, 0 };
     int X = w_X + fmodi(ox - w_ox + 256, 512) - 256, Y = w_Y + fmodi(oy - w_oy + 240, 480) - 240;
     for (int k = 0; k < 5 && bx == -99; k++) {
       int x = r_fdiv(X + AX[k], 256), y = r_fdiv(Y + AY[k], 240);
-      if (abs(x - mx) <= 1 && abs(y - my) <= 1 && w_fit(a, x, y) >= W_FIT) { bx = x; by = y; }
+      if (abs(x - mx) <= 1 && abs(y - my) <= 1) { int h = w_fit(a, x, y); if (h >= W_FIT) { bx = x; by = y; fh = h; } }
     }
   }
-  if (bx == -99) {                               /* found afresh: a new game, a loaded state, an elevator into another area */
-    static const int DX[9] = { 0, -1, 0, 1, 0, -1, 1, -1, 1 }, DY[9] = { 0, 0, -1, 0, 1, -1, -1, 1, 1 }; int best = W_FIT - 1;
+  /* Around the map position too, every frame (0.53): after a new game or a loaded state in the same area the old place can still
+   * fit 80% of a similar room next door (Brinstar's start fitted cell 4,14 for a second). The followed place stays on a tie. */
+  {
+    static const int DX[9] = { 0, -1, 0, 1, 0, -1, 1, -1, 1 }, DY[9] = { 0, 0, -1, 0, 1, -1, -1, 1, 1 }; int best = fh > W_FIT - 1 ? fh : W_FIT - 1;
     for (int k = 0; k < 9; k++) { int h = w_fit(a, mx + DX[k], my + DY[k]); if (h > best) { best = h; bx = mx + DX[k]; by = my + DY[k]; } }
   }
   if (bx == -99) { w_fa = -1; return 0; }

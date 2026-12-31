@@ -8,7 +8,9 @@ ROOT := $(abspath ..)
 OBJDIR := $(ROOT)/out/$(TARGET)/obj
 ifeq ($(TARGET),android)
 CC := clang --target=aarch64-linux-android23 --sysroot=$(ROOT)/out/sysroot
-CFLAGS := -O2 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -DANDROID
+# -fno-omit-frame-pointer (0.56): crashlog.c follows frame pointers for a crash report's call chain. CFLAGS aren't a make
+# dependency: delete out/android/obj when they change, so every object is built again.
+CFLAGS := -O2 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -fno-omit-frame-pointer -DANDROID
 else
 CC := clang
 CFLAGS := -O1 -g -fPIC
@@ -43,10 +45,10 @@ $(OBJDIR)/ra.o: ra.c ra.h nescore.h
 $(OBJDIR)/rajni.o: rajni.c ra.h
 	@mkdir -p $(OBJDIR)
 	$(CC) $(CFLAGS) -c rajni.c -o $@
-android: $(ROOT)/out/android/libfceumm.a $(RA_OBJS) $(RC_OBJS) nesjni.c nescore.c ra.h jni.map
+android: $(ROOT)/out/android/libfceumm.a $(RA_OBJS) $(RC_OBJS) nesjni.c nescore.c nescore.h rewind.c crashlog.c crashlog.h ra.h jni.map
 	$(CC) $(CFLAGS) -shared -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-soname,libmetroiddual.so \
 	  -Wl,--version-script=jni.map -Wl,-z,max-page-size=16384 \
-	  nesjni.c nescore.c $(RA_OBJS) $(RC_OBJS) $(ROOT)/out/android/libfceumm.a -L$(ROOT)/out/sysroot/usr/lib -lbuiltins -lm -llog -ldl -lc \
+	  nesjni.c nescore.c rewind.c crashlog.c $(RA_OBJS) $(RC_OBJS) $(ROOT)/out/android/libfceumm.a -L$(ROOT)/out/sysroot/usr/lib -lbuiltins -lm -llog -ldl -lc \
 	  -o $(ROOT)/out/android/libmetroiddual.so
-host: $(ROOT)/out/host/libfceumm.a drive.c nescore.c
-	$(CC) $(CFLAGS) drive.c nescore.c $(ROOT)/out/host/libfceumm.a -lm -o $(ROOT)/out/host/drive
+host: $(ROOT)/out/host/libfceumm.a drive.c nescore.c nescore.h rewind.c
+	$(CC) $(CFLAGS) drive.c nescore.c rewind.c $(ROOT)/out/host/libfceumm.a -lm -o $(ROOT)/out/host/drive

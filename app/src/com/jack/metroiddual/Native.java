@@ -6,6 +6,8 @@ import java.nio.ByteBuffer;
 public final class Native {
     static { System.loadLibrary("metroiddual"); }
     private Native() {}
+    /** 0.56 (Dual Playbook 15): a native crash writes a short report to path (native/crashlog.c). Before init. */
+    public static native void crashInstall(String path);
     public static native int init(String sysDir, String saveDir);
     public static native int load(String romPath);
     public static native void unload();
@@ -27,7 +29,15 @@ public final class Native {
     public static native void snapshot(byte[] out);
     /** States; RetroAchievements' counts (0.50) go beside each as "<path>.ra" and come back with it (native/ra.c). */
     public static native int stateSave(String path);
+    /** A load clears REWIND's history. */
     public static native int stateLoad(String path);
+    /** REWIND (0.57, native/rewind.c): on/off (off frees it), budget MB, a state every n frames. */
+    public static native void rewindSet(boolean on, int mb, int every);
+    public static native void rewindEvery(int every);
+    /** One step back, drawn by the next runFrame: 1 back, 0 at the oldest kept, -1 nothing kept. */
+    public static native int rewindStep();
+    /** states, history KB, a state's bytes, the last take's us, the mean, a step's mean bytes, budget MB, on, last step, every. */
+    public static native void rewindInfo(int[] out10);
 
     // RetroAchievements, softcore only (0.50; native/ra.c, rajni.c; Ra.java drives them)
     public static native boolean raInit();
